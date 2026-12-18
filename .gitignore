@@ -1,0 +1,17 @@
+.venv/
+vitis_ws/
+__pycache__/
+*.pyc
+hdl/ipcache/
+hdl/projects/antsdre310/antsdre310.runs/
+hdl/projects/antsdre310/antsdre310.cache/
+hdl/projects/antsdre310/antsdre310.gen/
+hdl/projects/antsdre310/antsdre310.hw/
+hdl/projects/antsdre310/antsdre310.ip_user_files/
+hdl/projects/antsdre310/antsdre310.sim/
+sim_data/ch24_fpga_*.txt
+sim_data/ch48_fpga_*.txt
+sim_data/stage6_dma_*.hex
+*.wdb
+*.jou
+*.log

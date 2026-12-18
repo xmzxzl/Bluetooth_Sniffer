@@ -1,0 +1,158 @@
+"""Offline SNF10 regressions. No board or existing capture is required."""
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+import bt_bredr_decoder as d
+
+
+A = (0x1234, 0x56, 0x789ABC)
+B = (0x9876, 0x54, 0x321ABC)
+SLOT = 625_000
+
+
+def frame(addr, ts, data=b"", seq=1, phy=None):
+    if phy is None:
+        phy = 2 if data else 4
+    hdr = struct.pack("<IHBBQHHhHII", d.PFBR_MAGIC, 0x5000 | (phy << 8), 12, 0xFF,
+                      ts, 12000, 80, 0, len(data), addr[2], seq)
+    return hdr + data + bytes(-len(data) % 8)
+
+
+def air(header, clk, payload=b""):
+    bits = np.concatenate((d.bytes_to_bits_lsb(header)[:18], d.bytes_to_bits_lsb(payload)))
+    w = d.bt_whiten(bits, clk)
+    return d.bits_to_bytes_lsb(np.concatenate((
+        [1, 0, 1, 0], d.fec13_encode(w[:18]),
+        d.fec23_encode(w[18:]) if payload else [], [0] * 6,
+    )).astype(np.int32))
+
+
+def poll(addr, ts, clk, lt=1):
+    return frame(addr, ts, air(d.build_br_hdr3(lt, 1, 1, 1, 0, addr[1]), clk))
+
+
+def fhs(ts, clk, bad_bch=False, flip_crc=False):
+    raw = bytearray(d.build_fhs_rawdata(A[2], A[1], B[1], 1, clk >> 1, master_nap=A[0]))
+    if bad_bch:
+        raw[3] ^= 0x15
+        raw[-2:] = d.bits_to_bytes_lsb(d.bt_crc16(d.bytes_to_bits_lsb(raw[3:21]), B[1]))
+    if flip_crc:
+        raw[-1] ^= 1
+    return frame(B, ts, air(raw[:3], 46, raw[3:]))
+
+
+def decode(data, **kwargs):
+    return d.parse_dualmode_stream(data, {A[2]: A[1], B[2]: B[1]}, **kwargs)[0]
+
+
+def export(packets, **kwargs):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "test.bttrp"
+        count = d.write_ellisys_bredr_bttrp(packets, path, **kwargs)
+        return count, path.read_text(encoding="ascii").splitlines() if path.exists() else []
+
+
+class DecoderTests(unittest.TestCase):
+    def test_fhs_parity_before_learning_even_after_crc_repair(self):
+        for flip in (False, True):
+            for bad in (False, True):
+                with self.subTest(bad=bad, flip=flip):
+                    known = {B[2]: B[1]}
+                    # The same header has a DM1 alias at seed 17. Pin seed 46
+                    # to exercise FHS rejection instead of selecting that alias.
+                    pkts, _ = d.parse_dualmode_stream(
+                        fhs(0, 1000, bad, flip), known, clk27_by_lap={B[2]: (B[1], 46, 0)}
+                    )
+                    self.assertEqual(pkts[0]["pkt_type_id"], 2)
+                    self.assertEqual(pkts[0]["crc_ok"], not bad)
+                    self.assertEqual(A[2] in known, not bad)
+                    self.assertEqual(export(pkts, raw_ota=True)[0], int(not bad))
+
+    def test_real_capture_crc_collision(self):
+        bits = d.bytes_to_bits_lsb(bytes.fromhex("8775DE7FCE8C5162E2ADAC91CB7568610379E5C3"))
+        self.assertTrue(np.array_equal(d.bt_crc16(bits[:144], 0xF6), bits[144:]))
+        self.assertFalse(d._valid_fhs_parity(bits[:144]))
+
+    def test_two_fhs_and_later_live_anchor(self):
+        data = (fhs(0, 1000) + poll(A, 4*SLOT, 1004)
+                + fhs(10*SLOT, 2468) + poll(A, 14*SLOT, 2472)
+                + poll(A, 25*SLOT, 11))
+        pkts = decode(data, clk27_by_lap={A[2]: (A[1], 11, 25*SLOT), B[2]: (B[1], 500, 0)})
+        self.assertFalse(pkts[0]["clk27_exact"])
+        self.assertEqual([p["clock_28"] for p in pkts if p["pkt_type"] == "POLL"], [2008, 4944, 22])
+
+    def test_live_history_unsorted_and_wrap(self):
+        first, second = 0x7FFFFFF, 0x12345
+        history = {A[2]: [(A[1], second, 10*SLOT), (A[1], first, 0)]}
+        pkts = decode(poll(A, SLOT, 0) + poll(A, 10*SLOT, second), clock_history=history)
+        self.assertTrue(all(p["hec_ok"] and p["clk27_exact"] for p in pkts))
+        self.assertEqual([p["clock_28"] for p in pkts], [0, second * 2])
+
+    def test_earlier_disconnected_clock_does_not_inherit_high_bits(self):
+        old = b"".join(poll(A, i*SLOT, 4+i) for i in range(12))
+        pkts = decode(old + poll(A, 2_000_000_000, 1010),
+                      clk27_by_lap={A[2]: (A[1], 1010, 2_000_000_000)})
+        self.assertTrue(all(p["hec_ok"] and not p["clk27_exact"] for p in pkts[:-1]))
+        self.assertTrue(pkts[-1]["clk27_exact"])
+
+    def test_id_after_truncated_payload(self):
+        prev = bytearray(frame(A, 1, b"x"*32))
+        struct.pack_into("<H", prev, 22, 160)
+        raw = prev + frame(B, 2, seq=2)
+        self.assertEqual(d.find_embedded_frame_boundary(raw, 0, len(raw), d.PFBR_MAGIC, 1, 1), 64)
+        self.assertTrue(decode(raw)[-1]["is_id_pkt"])
+        for magic, vf in [(d.PFBS_MAGIC, 0x5400), (d.PFBR_MAGIC, 0x5500)]:
+            struct.pack_into("<IH", raw, 64, magic, vf)
+            self.assertIsNone(d.find_embedded_frame_boundary(raw, 0, len(raw), d.PFBR_MAGIC, 1, 1))
+
+    def test_id_and_poll_not_crc(self):
+        pkts = decode(frame(B, 0) + poll(A, SLOT, 63) + fhs(2*SLOT, 64))
+        self.assertFalse(pkts[0]["hec_ok"] or pkts[0]["crc_ok"])
+        self.assertEqual(pkts[1]["pkt_type"], "POLL")
+        self.assertFalse(pkts[1]["crc_ok"])
+        pkts.append(dict(pkts[-1], pkt_type_id=3, encrypted_payload_valid=True, crc_ok=False))
+        self.assertEqual(d.br_check_stats(pkts), dict(id=1, headers=3, hec_pass=3, crc_checked=1, crc_pass=1))
+
+    def test_raw_ota_no_dedup_bootstrap_or_failed_header_ids(self):
+        pkts = decode(frame(B, 0) + poll(A, SLOT, 4))
+        bad = dict(pkts[1], hec_ok=False)
+        count, lines = export(pkts + [pkts[1], bad], pair_addrs=(A, B), raw_ota=True,
+                              include_hec_fail=True, ota_mac_complete=True)
+        items = [line for line in lines if line.startswith("Item ")]
+        self.assertEqual((count, len(items)), (3, 3))
+        self.assertEqual(sum("rawdata=" in line for line in items), 2)
+
+    def test_reverse_pair_order_and_tws(self):
+        pkts = decode(poll(A, 0, 7, lt=7) + poll(B, SLOT, 6),
+                      clk27_by_lap={A[2]: (A[1], 7, 0), B[2]: (B[1], 6, SLOT)})
+        self.assertEqual(pkts[0]["hdr18"] & 7, 7)
+        _, lines = export(pkts, pair_addrs=(A, B))
+        self.assertEqual(lines, export(pkts, pair_addrs=(B, A))[1])
+        self.assertIn("Declare bdaddr='98:76:54:32:1A:BC'", lines)
+        self.assertFalse(any("clock=66 " in line for line in export(pkts[:1], pair_addrs=(A, B))[1]))
+
+    def test_ambiguous_tws_alias_does_not_invent_second_central(self):
+        pkts = decode(poll(A, 0, 7, lt=7) + poll(B, SLOT, 6),
+                      clk27_by_lap={B[2]: (B[1], 6, SLOT)})
+        self.assertTrue(pkts[0]["header_ambiguous"])
+        self.assertIn("Declare bdaddr='98:76:54:32:1A:BC'", export(pkts, pair_addrs=(A, B))[1])
+
+    def test_lt7_does_not_hide_less_frequent_connection(self):
+        data = b"".join(poll(B, i*SLOT, i, lt=7) for i in range(12)) + poll(B, 12*SLOT, 12)
+        pkts = decode(data, clk27_by_lap={B[2]: (B[1], 0, 0)})
+        self.assertIn("Declare bdaddr='98:76:54:32:1A:BC'", export(pkts, pair_addrs=(A, B))[1])
+
+    def test_two_active_directions(self):
+        pkts = decode(poll(A, 0, 4) + poll(B, 8*SLOT, 6),
+                      clk27_by_lap={A[2]: (A[1], 4, 0), B[2]: (B[1], 6, 8*SLOT)})
+        _, lines = export(pkts, pair_addrs=(A, B))
+        self.assertEqual(lines, export(pkts, pair_addrs=(B, A))[1])
+        self.assertEqual(sum("rfchannel=37 clock=66 " in line for line in lines), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
