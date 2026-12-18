@@ -2,7 +2,6 @@
 
 ANTSDR-E310 上的当前蓝牙抓包工程，固件版本是 SNF10。一块 FPGA 同时做 Classic BR/EDR 和 BLE 1M/2M 的信道化、解调、成帧，再由板上固件经网口送到电脑。
 
-旧目录 `E:\projects\FPGA_Works\BT_PFB` 保持原样，这里没有阶段 1 到 9 的独立程序，也没有 32 通道链路。固件源文件名里的 `s2`、`s3`、`s5` 是当前程序的组成部分。`ble_sniffer_stage3_host.py` 是当前 BLE 解调和导出代码，实时接收和 Classic 解码都会调用它。
 
 ## 使用说明
 
