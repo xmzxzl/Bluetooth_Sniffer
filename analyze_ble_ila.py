@@ -84,13 +84,13 @@ def configure_fonts() -> None:
 def bits_to_bytes_lsb(bits: np.ndarray) -> bytes:
     """Pack LSB-first bitstream into bytes."""
     n_bytes = len(bits) // 8
-    out = bytearray(n_bytes)
-    for i in range(n_bytes):
-        val = 0
-        for b in range(8):
-            val |= (int(bits[i * 8 + b]) & 1) << b
-        out[i] = val
-    return bytes(out)
+    if n_bytes == 0:
+        return b""
+    packed = np.zeros(n_bytes, dtype=np.uint8)
+    block = np.asarray(bits[: n_bytes * 8])
+    for bit in range(8):
+        packed |= (block[bit::8].astype(np.uint8) & np.uint8(1)) << np.uint8(bit)
+    return packed.tobytes()
 
 
 def bytes_to_bits_lsb(data: bytes) -> np.ndarray:

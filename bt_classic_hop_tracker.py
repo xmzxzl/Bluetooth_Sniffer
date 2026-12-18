@@ -305,6 +305,11 @@ def bt_hop_connection_vec(
     return ch
 
 
+def _u27(value: int) -> np.uint32:
+    """Keep a slot offset inside CLK[27:1]. NumPy 2 rejects np.uint32(negative)."""
+    return np.uint32(int(value) & 0x07FFFFFF)
+
+
 def solve_clk27_vectorized(
     uap: int,
     lap: int,
@@ -355,11 +360,11 @@ def solve_clk27_vectorized(
             for start in range(0, len(base_arr), chunk_sz):
                 blk = base_arr[start : start + chunk_sz]
                 p0 = bt_hop_connection_vec(
-                    uap_lap, (blk + np.uint32(a0_off)) & np.uint32(0x07FFFFFF),
+                    uap_lap, (blk + _u27(a0_off)) & np.uint32(0x07FFFFFF),
                     afh_en=afh_en, afh_map=afh_map, used_bank_arr=used_bank_arr,
                 )
                 p1 = bt_hop_connection_vec(
-                    uap_lap, (blk + np.uint32(a1_off)) & np.uint32(0x07FFFFFF),
+                    uap_lap, (blk + _u27(a1_off)) & np.uint32(0x07FFFFFF),
                     afh_en=afh_en, afh_map=afh_map, used_bank_arr=used_bank_arr,
                 )
                 m = (p0 == a0_ch) | (p1 == a1_ch)
@@ -369,7 +374,7 @@ def solve_clk27_vectorized(
             for start in range(0, len(base_arr), chunk_sz):
                 blk = base_arr[start : start + chunk_sz]
                 p0 = bt_hop_connection_vec(
-                    uap_lap, (blk + np.uint32(a0_off)) & np.uint32(0x07FFFFFF),
+                    uap_lap, (blk + _u27(a0_off)) & np.uint32(0x07FFFFFF),
                     afh_en=afh_en, afh_map=afh_map, used_bank_arr=used_bank_arr,
                 )
                 m = p0 == a0_ch
@@ -382,7 +387,7 @@ def solve_clk27_vectorized(
         if len(anchors) >= 4:
             score4 = np.zeros(len(surv_base), dtype=np.uint8)
             for s_off, tgt_ch in anchors:
-                s_clk = (surv_base + np.uint32(s_off)) & np.uint32(0x07FFFFFF)
+                s_clk = (surv_base + _u27(s_off)) & np.uint32(0x07FFFFFF)
                 pred = bt_hop_connection_vec(
                     uap_lap, s_clk, afh_en=afh_en, afh_map=afh_map, used_bank_arr=used_bank_arr
                 )
@@ -393,7 +398,7 @@ def solve_clk27_vectorized(
 
         full_score = np.zeros(len(surv_base), dtype=np.int32)
         for s_off, tgt_ch in obs:
-            s_clk = (surv_base + np.uint32(s_off)) & np.uint32(0x07FFFFFF)
+            s_clk = (surv_base + _u27(s_off)) & np.uint32(0x07FFFFFF)
             pred = bt_hop_connection_vec(uap_lap, s_clk, afh_en=afh_en, afh_map=afh_map, used_bank_arr=used_bank_arr)
             full_score += (pred == tgt_ch).astype(np.int32)
 
@@ -840,7 +845,7 @@ def solve_clk27_afh_unremapped_voting(
             blk = base_arr[start : start + chunk_sz]
             mask = np.zeros(len(blk), dtype=bool)
             for s_off, tgt_ch in probe_4:
-                s_clk = (blk + np.uint32(s_off)) & np.uint32(0x07FFFFFF)
+                s_clk = (blk + _u27(s_off)) & np.uint32(0x07FFFFFF)
                 mask |= (bt_hop_connection_vec(uap_lap, s_clk, afh_en=True, afh_map=FULL_AFH_MAP) == tgt_ch)
             if np.any(mask):
                 surv_chunks.append(blk[mask])
@@ -852,7 +857,7 @@ def solve_clk27_afh_unremapped_voting(
         if len(probe_all) > len(probe_4):
             sc_p = np.zeros(len(surv_base), dtype=np.uint8)
             for s_off, tgt_ch in probe_all:
-                s_clk = (surv_base + np.uint32(s_off)) & np.uint32(0x07FFFFFF)
+                s_clk = (surv_base + _u27(s_off)) & np.uint32(0x07FFFFFF)
                 sc_p += (bt_hop_connection_vec(uap_lap, s_clk, afh_en=True, afh_map=FULL_AFH_MAP) == tgt_ch).astype(np.uint8)
             min_p = 3 if len(probe_all) >= 10 else 2
             surv_base = surv_base[sc_p >= min_p]
@@ -861,7 +866,7 @@ def solve_clk27_afh_unremapped_voting(
 
         full_score = np.zeros(len(surv_base), dtype=np.int32)
         for s_off, tgt_ch in eval_obs:
-            s_clk = (surv_base + np.uint32(s_off)) & np.uint32(0x07FFFFFF)
+            s_clk = (surv_base + _u27(s_off)) & np.uint32(0x07FFFFFF)
             full_score += (bt_hop_connection_vec(uap_lap, s_clk, afh_en=True, afh_map=FULL_AFH_MAP) == tgt_ch).astype(np.int32)
 
         order = np.argsort(full_score)[::-1]

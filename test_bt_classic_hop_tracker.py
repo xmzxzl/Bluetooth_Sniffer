@@ -10,7 +10,7 @@ from bt_bredr_decoder import (
     fec13_encode, fec23_encode,
 )
 from bt_classic_hop_tracker import (
-    BT_SLOT_NS, CLK27_MASK, FULL_AFH_MAP, ClassicHopTrackSession, bt_hop_connection,
+    BT_SLOT_NS, CLK27_MASK, FULL_AFH_MAP, ClassicHopTrackSession, _u27, bt_hop_connection,
 )
 
 
@@ -65,6 +65,12 @@ class TrackerTests(unittest.TestCase):
         self.feed(request())
         self.feed(frame(A, 3, lmp=bytes([6, 19])))
         self.assertTrue(self.s._pending_switch.accepted)
+
+    def test_negative_slot_offset_wraps_on_numpy2(self):
+        blk = np.array([0, 0x10, 0x07FFFFFE], dtype=np.uint32)
+        got = (blk + _u27(-3)) & np.uint32(0x07FFFFFF)
+        expect = np.array([(int(v) - 3) & 0x07FFFFFF for v in blk], dtype=np.uint32)
+        self.assertTrue(np.array_equal(got, expect))
 
     def test_unconfirmed_rejected_and_mismatched(self):
         self.s.peer_clkn_map[B] = (NEW, T0)

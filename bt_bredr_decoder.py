@@ -21,6 +21,11 @@ from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 
+try:
+    from numba import njit
+except ImportError:  # Keep the pure-Python demodulator when Numba is not installed.
+    njit = None
+
 from analyze_ble_ila import (
     BLE_ADV_AA,
     BLE_CRC_INIT,
@@ -136,13 +141,8 @@ def lap_to_sync_word(lap: int) -> int:
     return ((x << 34) | rem) ^ pn64
 
 
-def bt_whiten(bits: np.ndarray, clk6_1: int) -> np.ndarray:
-    """
-    Classic Bluetooth 7-bit whitening LFSR (Core Spec Vol 2 Part B Section 7.2):
-    g(D) = D^7 + D^4 + 1, initialized as [CLK1, CLK2, CLK3, CLK4, CLK5, CLK6, 1]
-    (stage 6 shifted out first: 1, CLK6, CLK5, CLK4, CLK3, CLK2, CLK1, ...).
-    Verified 120/120 (100.0% HEC pass) on real OTA Classic BR/EDR hardware!
-    """
+def _bt_whiten_lfsr(bits: np.ndarray, clk6_1: int) -> np.ndarray:
+    """Bit-at-a-time whitening LFSR. Used only to build the cached stream."""
     c = clk6_1 & 0x3F
     s = [(c >> i) & 1 for i in range(6)] + [1]
     out = np.empty(len(bits), dtype=np.int32)
@@ -151,6 +151,31 @@ def bt_whiten(bits: np.ndarray, clk6_1: int) -> np.ndarray:
         out[k] = int(bits[k]) ^ b
         s = [b, s[0], s[1], s[2], s[3] ^ b, s[4], s[5]]
     return out
+
+
+# One period of the length-127 whitening sequence for every CLK[6:1].
+_WHITEN_STREAM = np.stack([
+    _bt_whiten_lfsr(np.zeros(127, dtype=np.int32), c) for c in range(64)
+])
+
+
+def bt_whiten(bits: np.ndarray, clk6_1: int) -> np.ndarray:
+    """
+    Classic Bluetooth 7-bit whitening LFSR (Core Spec Vol 2 Part B Section 7.2):
+    g(D) = D^7 + D^4 + 1, initialized as [CLK1, CLK2, CLK3, CLK4, CLK5, CLK6, 1]
+    (stage 6 shifted out first: 1, CLK6, CLK5, CLK4, CLK3, CLK2, CLK1, ...).
+    Verified 120/120 (100.0% HEC pass) on real OTA Classic BR/EDR hardware!
+    """
+    n = len(bits)
+    if n == 0:
+        return np.empty(0, dtype=np.int32)
+    c = int(clk6_1) & 0x3F
+    if n <= 127:
+        mask = _WHITEN_STREAM[c, :n]
+    else:
+        reps = (n + 126) // 127
+        mask = np.tile(_WHITEN_STREAM[c], reps)[:n]
+    return np.asarray(bits, dtype=np.int32) ^ mask
 
 
 def reverse_uap_from_hec(hdr10_bits: np.ndarray, hec8_bits: np.ndarray) -> int:
@@ -269,13 +294,7 @@ def bt_hec_crc8(hdr10_bits: np.ndarray, uap: int) -> np.ndarray:
     return np.array(list(reversed(reg)), dtype=np.int32)
 
 
-def bt_crc16(data_bits: np.ndarray, uap: int) -> np.ndarray:
-    """
-    Classic Bluetooth 16-bit payload CRC-CCITT (Vol 2 Part B 7.1.1 / Fig. 7.2):
-    g(D) = D^16 + D^12 + D^5 + 1, initialized with UAP in lower byte (stages 0..7,
-    LSB at stage 0, MSB at stage 7) and 0 in stages 8..15.
-    Verified bit-for-bit against Ellisys official HfpSco.bttrp (FHS + DM1).
-    """
+def _bt_crc16_python(data_bits: np.ndarray, uap: int) -> np.ndarray:
     reg = [(uap >> i) & 1 for i in range(8)] + [0] * 8
     for bit in data_bits:
         fb = int(bit) ^ reg[15]
@@ -288,6 +307,49 @@ def bt_crc16(data_bits: np.ndarray, uap: int) -> np.ndarray:
             reg[12], reg[13], reg[14],
         ]
     return np.array(list(reversed(reg)), dtype=np.int32)
+
+
+if njit is not None:
+    @njit(cache=True)
+    def _bt_crc16_numba(bits, uap):
+        reg = uap & 0xFF
+        for i in range(len(bits)):
+            bit = int(bits[i]) & 1
+            fb = bit ^ ((reg >> 15) & 1)
+            reg = (
+                fb
+                | ((reg & 1) << 1)
+                | (((reg >> 1) & 1) << 2)
+                | (((reg >> 2) & 1) << 3)
+                | (((reg >> 3) & 1) << 4)
+                | ((((reg >> 4) & 1) ^ fb) << 5)
+                | (((reg >> 5) & 1) << 6)
+                | (((reg >> 6) & 1) << 7)
+                | (((reg >> 7) & 1) << 8)
+                | (((reg >> 8) & 1) << 9)
+                | (((reg >> 9) & 1) << 10)
+                | (((reg >> 10) & 1) << 11)
+                | ((((reg >> 11) & 1) ^ fb) << 12)
+                | (((reg >> 12) & 1) << 13)
+                | (((reg >> 13) & 1) << 14)
+                | (((reg >> 14) & 1) << 15)
+            )
+        out = np.empty(16, dtype=np.int32)
+        for i in range(16):
+            out[i] = (reg >> (15 - i)) & 1
+        return out
+
+
+def bt_crc16(data_bits: np.ndarray, uap: int) -> np.ndarray:
+    """
+    Classic Bluetooth 16-bit payload CRC-CCITT (Vol 2 Part B 7.1.1 / Fig. 7.2):
+    g(D) = D^16 + D^12 + D^5 + 1, initialized with UAP in lower byte (stages 0..7,
+    LSB at stage 0, MSB at stage 7) and 0 in stages 8..15.
+    Verified bit-for-bit against Ellisys official HfpSco.bttrp (FHS + DM1).
+    """
+    if njit is not None and len(data_bits) > 0:
+        return _bt_crc16_numba(np.asarray(data_bits), int(uap) & 0xFF)
+    return _bt_crc16_python(data_bits, uap)
 
 
 _BT_CRC16_SYN_TABLE: Dict[int, int] = {}
@@ -393,27 +455,31 @@ def fec23_encode(data_bits: np.ndarray) -> np.ndarray:
     return np.concatenate(out) if out else np.zeros(0, dtype=np.int32)
 
 
+def _fec23_calc_syn(blk15) -> int:
+    reg = [0, 0, 0, 0, 0]
+    for b in blk15[:10]:
+        fb = int(b) ^ reg[4]
+        reg = [fb, reg[0], reg[1] ^ fb, reg[2], reg[3] ^ fb]
+    exp_par = list(reversed(reg))
+    syn = 0
+    for i in range(5):
+        if exp_par[i] != int(blk15[10 + i]):
+            syn |= 1 << i
+    return syn
+
+
+_FEC23_SYN_TO_POS: Dict[int, int] = {}
+for _fec_pos in range(15):
+    _fec_vec = np.zeros(15, dtype=np.int32)
+    _fec_vec[_fec_pos] = 1
+    _FEC23_SYN_TO_POS[_fec23_calc_syn(_fec_vec)] = _fec_pos
+del _fec_pos, _fec_vec
+
+
 def fec23_decode(enc_bits: np.ndarray) -> Tuple[np.ndarray, int]:
     """Decode (15,10) Hamming blocks with single-bit error correction."""
-    # Precompute 1-bit syndrome table
-    def calc_syn(blk15):
-        reg = [0, 0, 0, 0, 0]
-        for b in blk15[:10]:
-            fb = int(b) ^ reg[4]
-            reg = [fb, reg[0], reg[1] ^ fb, reg[2], reg[3] ^ fb]
-        exp_par = list(reversed(reg))
-        syn = 0
-        for i in range(5):
-            if exp_par[i] != int(blk15[10 + i]):
-                syn |= (1 << i)
-        return syn
-
-    syn_to_pos: Dict[int, int] = {}
-    for pos in range(15):
-        v = np.zeros(15, dtype=np.int32)
-        v[pos] = 1
-        syn_to_pos[calc_syn(v)] = pos
-
+    calc_syn = _fec23_calc_syn
+    syn_to_pos = _FEC23_SYN_TO_POS
     n_blks = len(enc_bits) // 15
     out = []
     corrected = 0
@@ -1005,6 +1071,166 @@ def _build_rrc_taps_2sps(alpha: float = 0.40, span_syms: int = 6) -> np.ndarray:
 _EDR_RRC_TAPS = _build_rrc_taps_2sps(alpha=0.40, span_syms=6)
 
 
+if njit is not None:
+    @njit(cache=True)
+    def _edr_lanczos3(z, pos):
+        """Same 6-tap Lanczos-3 as _interp_complex_lanczos3, compiled for the symbol loop."""
+        n = len(z)
+        i0 = int(math.floor(pos))
+        frac = pos - i0
+        if i0 < 0:
+            return z[0]
+        if i0 >= n - 1:
+            return z[n - 1]
+        if abs(frac) <= 1e-6:
+            return z[i0]
+        if i0 < 2 or i0 >= n - 3:
+            return (1.0 - frac) * z[i0] + frac * z[i0 + 1]
+        acc = 0j
+        wsum = 0.0
+        pi_f = math.pi
+        for k in range(-2, 4):
+            dd = frac - k
+            if abs(dd) < 1e-9:
+                return z[i0 + k]
+            pd = pi_f * dd
+            w = (math.sin(pd) / pd) * (math.sin(pd / 3.0) / (pd / 3.0))
+            acc += w * z[i0 + k]
+            wsum += w
+        if wsum != 0.0:
+            return acc / wsum
+        return (1.0 - frac) * z[i0] + frac * z[i0 + 1]
+
+    @njit(cache=True)
+    def _edr_wrap_pi(x):
+        two_pi = 2.0 * math.pi
+        while x > math.pi:
+            x -= two_pi
+        while x < -math.pi:
+            x += two_pi
+        return x
+
+    @njit(cache=True)
+    def _edr_symbol_loops(z, starts, cfos, angles, key_bits):
+        """Per-candidate Gardner loop. Bit-identical to the Python loop on real captures."""
+        n_cand = len(starts)
+        n_samps = len(z)
+        n_angles = len(angles)
+        n_key = key_bits.shape[1]
+        out_bits = np.empty((n_cand, n_samps * n_key), dtype=np.int32)
+        out_err = np.empty((n_cand, n_samps), dtype=np.float64)
+        out_n = np.zeros(n_cand, dtype=np.int32)
+        out_evm = np.ones(n_cand, dtype=np.float64)
+        out_ok = np.zeros(n_cand, dtype=np.int32)
+        for ci in range(n_cand):
+            pos = starts[ci] + 18.0
+            if pos + 32.0 >= n_samps:
+                continue
+            z_prev = _edr_lanczos3(z, pos)
+            est_syms = int((n_samps - 1.0 - pos) // 2.0)
+            do_gardner = est_syms >= 32
+            cfo_rad = cfos[ci]
+            init_cfo = cfos[ci]
+            tau_corr = 0.0
+            n_sym = 0
+            bit_n = 0
+            while True:
+                next_pos = pos + 2.0
+                if next_pos >= n_samps:
+                    break
+                z_cur = _edr_lanczos3(z, next_pos if next_pos < (n_samps - 1.0) else (n_samps - 1.0))
+                prod = z_cur * np.conj(z_prev)
+                dp = math.atan2(prod.imag, prod.real)
+                ang = _edr_wrap_pi(dp - cfo_rad)
+                best_k = 0
+                best_err = _edr_wrap_pi(ang - angles[0])
+                best_abs = abs(best_err)
+                for k in range(1, n_angles):
+                    e = _edr_wrap_pi(ang - angles[k])
+                    ae = abs(e)
+                    if ae < best_abs:
+                        best_abs = ae
+                        best_err = e
+                        best_k = k
+                for b in range(n_key):
+                    out_bits[ci, bit_n] = key_bits[best_k, b]
+                    bit_n += 1
+                out_err[ci, n_sym] = best_abs
+                cfo_rad += 0.03 * best_err
+                if cfo_rad > init_cfo + 0.25:
+                    cfo_rad = init_cfo + 0.25
+                elif cfo_rad < init_cfo - 0.25:
+                    cfo_rad = init_cfo - 0.25
+                step_delta = 0.0
+                if do_gardner and (pos + 1.0) < (n_samps - 1.0):
+                    z_mid = _edr_lanczos3(z, pos + 1.0)
+                    rot_cur = complex(math.cos(cfo_rad), -math.sin(cfo_rad))
+                    rot_mid = complex(math.cos(0.5 * cfo_rad), -math.sin(0.5 * cfo_rad))
+                    u_cur = z_cur * rot_cur
+                    u_mid = z_mid * rot_mid
+                    den = (z_cur.real * z_cur.real + z_cur.imag * z_cur.imag) + (
+                        z_prev.real * z_prev.real + z_prev.imag * z_prev.imag
+                    ) + 1e-9
+                    e_g = ((u_cur - z_prev) * np.conj(u_mid)).real / den
+                    nudge = -0.025 * e_g
+                    if nudge > 0.03:
+                        nudge = 0.03
+                    elif nudge < -0.03:
+                        nudge = -0.03
+                    if (tau_corr + nudge) > -1.25 and (tau_corr + nudge) < 1.25:
+                        step_delta = nudge
+                pos = next_pos + step_delta
+                if pos > n_samps - 1.0:
+                    pos = n_samps - 1.0
+                tau_corr += step_delta
+                if step_delta != 0.0:
+                    z_prev = _edr_lanczos3(z, pos)
+                else:
+                    z_prev = z_cur
+                n_sym += 1
+            if bit_n >= 32:
+                out_n[ci] = bit_n
+                out_ok[ci] = 1
+                cut = n_sym - 18
+                if cut < 16:
+                    cut = 16
+                if cut > n_sym:
+                    cut = n_sym
+                acc = 0.0
+                for ei in range(cut):
+                    acc += out_err[ci, ei]
+                out_evm[ci] = acc / cut if cut else 1.0
+        return out_bits, out_n, out_evm, out_ok
+
+    def _edr_iq_candidates_numba(z, top_starts, keys, angles, clk6_1):
+        key_bits = np.empty((len(keys), len(keys[0])), dtype=np.int32)
+        for i, k in enumerate(keys):
+            for b, bit in enumerate(k):
+                key_bits[i, b] = int(bit)
+        ang = np.asarray(angles, dtype=np.float64)
+        keep = [i for i, cand in enumerate(top_starts) if float(cand[1]) + 50.0 < len(z)]
+        if not keep:
+            return []
+        starts = np.empty(len(keep), dtype=np.float64)
+        cfos = np.empty(len(keep), dtype=np.float64)
+        scores = []
+        for j, i in enumerate(keep):
+            starts[j] = float(top_starts[i][1])
+            cfos[j] = float(top_starts[i][2])
+            scores.append(float(top_starts[i][0]))
+        bits, ns, evm, ok = _edr_symbol_loops(np.ascontiguousarray(z), starts, cfos, ang, key_bits)
+        results = []
+        for i, score in enumerate(scores):
+            if not ok[i]:
+                continue
+            raw_bits = bits[i, : int(ns[i])].copy()
+            full_w = bt_whiten(np.concatenate([np.zeros(18, dtype=np.int32), raw_bits]), clk6_1)
+            dewh = full_w[18:]
+            if len(dewh) >= 32:
+                results.append((score, dewh, float(evm[i])))
+        return results
+
+
 def _edr_iq_demod_from_z(
     z_in: np.ndarray, clk6_1: int, is_8dpsk: bool = False
 ) -> List[Tuple[float, np.ndarray, float]]:
@@ -1067,14 +1293,16 @@ def _edr_iq_demod_from_z(
     for cand in raw_cands:
         if all(abs(cand[1] - prev[1]) >= 0.24 for prev in top_starts):
             top_starts.append(cand)
-            if len(top_starts) >= 4:
-                break
+        if len(top_starts) >= 4:
+            break
 
     const_map = DPSK8_MAP if is_8dpsk else PI4_DQPSK_MAP
     keys = tuple(const_map.keys())
     angles = tuple(float(const_map[k]) for k in keys)
     n_angles = len(angles)
     two_pi = 2.0 * math.pi
+    if njit is not None and top_starts:
+        return _edr_iq_candidates_numba(z, top_starts, keys, angles, clk6_1)
 
     def _wrap_pi(x: float) -> float:
         while x > math.pi:
@@ -1846,6 +2074,8 @@ def write_ellisys_bredr_bttrp(
       - `slave_addr`: optional `(nap, uap, lap)` for exact 48-bit Peripheral BD_ADDR.
       - `pair_addrs`: two unordered `(nap, uap, lap)` addresses; derive roles from traffic.
       - `raw_ota`: only captured, representable packets; no inference, bootstrap or deduplication.
+        `ota_mac_complete` is still honored: a Declare line alone cannot attach the
+        peripheral NAP, so Ellisys reports `Key: Not applicable`.
       - Automatically preserves exact 28-bit `CLK[27:0]` (`base_clk_offset=0`)
         whenever `p0["clk27_exact"]` is True.
 
@@ -1856,7 +2086,7 @@ def write_ellisys_bredr_bttrp(
     from collections import Counter, defaultdict
 
     if raw_ota:
-        bootstrap_piconet = ota_mac_complete = infer_missing_lmp_enc_reqs = False
+        bootstrap_piconet = infer_missing_lmp_enc_reqs = False
         gate_encrypted_by_handshake = False
         include_hec_fail = False  # A failed header is not a real headerless ID.
     filtered = [
@@ -1943,8 +2173,21 @@ def write_ellisys_bredr_bttrp(
     if pair_addrs:
         master_nap_by_lap = {**(master_nap_by_lap or {}), **{lp: a[0] for lp, a in peers.items()}}
         central_laps = {lp for lp in peers if lt_counts[lp]} | has_real_fhs
+        paged = [lp for lp in real_fhs_paged_laps if lp in peers]
         if len(central_laps) == 1 and len(peers) == 2:
             slave_addr = next(addr for lp, addr in peers.items() if lp not in central_laps)
+        elif len(peers) == 2 and len(paged) == 1:
+            # Page FHS access code is the peripheral, even if that peripheral
+            # later sends its own FHS or takes master slots.
+            slave_addr = peers[paged[0]]
+        elif len(peers) == 2:
+            ranked = sorted(peers, key=lambda lp: sum(lt_counts[lp].values()), reverse=True)
+            hi = sum(lt_counts[ranked[0]].values())
+            lo = sum(lt_counts[ranked[1]].values())
+            if hi > lo and hi >= 10:
+                slave_addr = peers[ranked[1]]
+            else:
+                slave_addr = None
         else:
             slave_addr = None
 
@@ -2070,16 +2313,84 @@ def write_ellisys_bredr_bttrp(
                         return start_idx, ota_mc_pkts[start_idx], 1
                 return None
 
+            def _mac_preamble_free(t_anchor_raw: int) -> bool:
+                lo = t_anchor_raw - 10_700_000
+                for pkt in filtered:
+                    ts_pkt = int(pkt["ts_ns"])
+                    if lo <= ts_pkt < t_anchor_raw:
+                        return False
+                return True
+
             first_hit = _find_conn_anchor(0, int(ota_mc_pkts[0]["ts_ns"]) + 10_000_000_000) if ota_mc_pkts else None
+            if first_hit is None:
+                # Mid-stream captures often have no FHS in the opening window.
+                # Place one completion before the first central packet whose
+                # 10.7 ms preamble is empty, so the peripheral NAP applies to
+                # the packets that follow.
+                for k, pk in enumerate(ota_mc_pkts):
+                    if not (pk["hec_ok"] and not pk.get("is_id_pkt", False)):
+                        continue
+                    even = (int(pk["clock_28"]) & 2) == 0
+                    clk_pk = int(pk["clock_28"]) & 0x0FFFFFFF
+                    dt_pk = 0 if even else (8 + (clk_pk & 2))
+                    if _mac_preamble_free(int(pk["ts_ns"]) - dt_pk * 312500):
+                        first_hit = (k, pk, 0 if even else 1)
+                        break
             seen_enc_ota = False
             last_mc_ts_raw = -10_000_000_000
+
+            def _anchor_before_page(p_ai, inc_pni, t_prev):
+                """Return (pkt, clk, include_poll_null, t_cand) with a free 10.7 ms preamble.
+
+                When the page train sits in that preamble, move the completion to the
+                first packet of the train. t_prev is the previous central packet, if any.
+                """
+                clk_i = int(p_ai["clock_28"]) & 0x0FFFFFFF
+                dt_i = 0 if inc_pni == 0 else (8 + (clk_i & 2))
+                t_cand = int(p_ai["ts_ns"]) - dt_i * 312500
+                anchor_clk = (clk_i - dt_i) & 0x0FFFFFFF
+                blockers = [
+                    pk for pk in filtered
+                    if t_cand - 10_700_000 <= int(pk["ts_ns"]) < t_cand
+                ]
+                slave_only = bool(blockers) and all(
+                    (pk["lap"] & 0xFFFFFF) == (slave_lap & 0xFFFFFF) for pk in blockers
+                )
+                if not slave_only:
+                    return p_ai, anchor_clk, inc_pni, t_cand
+                if t_prev is None:
+                    run = [pk for pk in filtered if t_cand - 10_700_000 <= int(pk["ts_ns"]) < t_cand]
+                    if not run:
+                        return None
+                    lead = min(run, key=lambda pk: int(pk["ts_ns"]))
+                    guard = 0
+                    while guard < 100000:
+                        guard += 1
+                        earlier = [
+                            pk for pk in filtered
+                            if int(lead["ts_ns"]) - 10_700_000 <= int(pk["ts_ns"]) < int(lead["ts_ns"])
+                        ]
+                        if not earlier:
+                            break
+                        lead = min(earlier, key=lambda pk: int(pk["ts_ns"]))
+                else:
+                    lead = next((pk for pk in filtered if t_prev < int(pk["ts_ns"]) < int(p_ai["ts_ns"])), None)
+                    if lead is None:
+                        return None
+                t_lead = int(lead["ts_ns"])
+                if not _mac_preamble_free(t_lead):
+                    return None
+                ticks = int(round((t_cand - t_lead) / 312_500.0))
+                return lead, (anchor_clk - ticks) & 0x0FFFFFFC, 0, t_lead
+
             if first_hit is not None:
                 _, p_a0, inc_pn0 = first_hit
-                clk0 = int(p_a0["clock_28"]) & 0x0FFFFFFF
-                dt0 = 0 if inc_pn0 == 0 else (8 + (clk0 & 2))
-                lt0 = (p_a0["hdr18"] & 7) or def_lt
-                ota_mc_anchors.append((p_a0, (clk0 - dt0) & 0x0FFFFFFF, lt0, inc_pn0))
-                last_mc_ts_raw = int(p_a0["ts_ns"]) - dt0 * 312500
+                placed = _anchor_before_page(p_a0, inc_pn0, None)
+                if placed is not None:
+                    pkt0, clk0, inc0, t0_mc = placed
+                    lt0 = (pkt0["hdr18"] & 7) or (p_a0["hdr18"] & 7) or def_lt
+                    ota_mc_anchors.append((pkt0, clk0, lt0, inc0))
+                    last_mc_ts_raw = t0_mc
 
             for i in range(1, len(ota_mc_pkts)):
                 op_prev = _is_plain_lmp_op(ota_mc_pkts[i - 1])
@@ -2092,19 +2403,42 @@ def write_ellisys_bredr_bttrp(
                     win_end = ts_i + 3_000_000_000
                 elif seen_enc_ota and gap_ns >= 20_000_000:
                     win_end = ts_i + 500_000_000
+                if gap_ns >= 1_000_000_000:
+                    # A long central gap filled by the peripheral's own access code
+                    # is a page or a peripheral-as-master stretch. Its NAP is not on
+                    # the air, so bind it at the start of that stretch.
+                    t_prev_gap = int(ota_mc_pkts[i - 1]["ts_ns"])
+                    periph_run = [
+                        pk for pk in filtered
+                        if t_prev_gap < int(pk["ts_ns"]) < ts_i
+                        and (pk["lap"] & 0xFFFFFF) == (slave_lap & 0xFFFFFF)
+                    ]
+                    if len(periph_run) >= 8:
+                        lead_run = periph_run[0]
+                        t_run = int(lead_run["ts_ns"])
+                        if _mac_preamble_free(t_run) and (t_run - last_mc_ts_raw) >= 1_000_000_000:
+                            p_prev = ota_mc_pkts[i - 1]
+                            clk_prev = int(p_prev["clock_28"]) & 0x0FFFFFFF
+                            ticks_run = int(round((t_run - t_prev_gap) / 312_500.0))
+                            lt_run = (p_prev["hdr18"] & 7) or def_lt
+                            ota_mc_anchors.append((
+                                lead_run, (clk_prev + ticks_run) & 0x0FFFFFFC, lt_run, 0,
+                            ))
+                            last_mc_ts_raw = t_run
                 if win_end <= 0:
                     continue
                 hit_i = _find_conn_anchor(i, win_end)
                 if hit_i is None:
                     continue
                 _, p_ai, inc_pni = hit_i
-                clk_i = int(p_ai["clock_28"]) & 0x0FFFFFFF
-                dt_i = 0 if inc_pni == 0 else (8 + (clk_i & 2))
-                t_cand_raw = int(p_ai["ts_ns"]) - dt_i * 312500
+                placed_i = _anchor_before_page(p_ai, inc_pni, int(ota_mc_pkts[i - 1]["ts_ns"]))
+                if placed_i is None:
+                    continue
+                anchor_pkt, anchor_clk, anchor_inc, t_cand_raw = placed_i
                 if (t_cand_raw - last_mc_ts_raw) < 1_000_000_000:
                     continue
-                lt_i = (p_ai["hdr18"] & 7) or def_lt
-                ota_mc_anchors.append((p_ai, (clk_i - dt_i) & 0x0FFFFFFF, lt_i, inc_pni))
+                lt_i = (anchor_pkt["hdr18"] & 7) or (p_ai["hdr18"] & 7) or def_lt
+                ota_mc_anchors.append((anchor_pkt, anchor_clk, lt_i, anchor_inc))
                 last_mc_ts_raw = t_cand_raw
                 seen_enc_ota = False
 
@@ -3132,12 +3466,18 @@ def parse_dualmode_stream(
         if klap not in (BT_GIAC_LAP, BT_LIAC_LAP):
             _assign_clock_segments(frames, klap, anchors.get(klap, {}), clk_lock.get(klap), uap_by_lap.get(klap))
 
-    decoded_br = [
-        decode_pfbr_frame(fr, uap_by_lap,
-                          clk_lock_by_lap={fr["lap"]: fr["_clock_anchor"]} if "_clock_anchor" in fr else None,
-                          esco_len_by_lt=esco_len_by_lt)
-        for fr in br_frames
-    ]
+    decoded_br = []
+    n_fr = len(br_frames)
+    for i, fr in enumerate(br_frames):
+        if n_fr >= 4000 and i % 4000 == 0:
+            print(f"[Decode] {i}/{n_fr} Classic frames", flush=True)
+        decoded_br.append(decode_pfbr_frame(
+            fr, uap_by_lap,
+            clk_lock_by_lap={fr["lap"]: fr["_clock_anchor"]} if "_clock_anchor" in fr else None,
+            esco_len_by_lt=esco_len_by_lt,
+        ))
+    if n_fr >= 4000:
+        print(f"[Decode] {n_fr}/{n_fr} Classic frames", flush=True)
     return decoded_br, bytes(ble_buf)
 
 
@@ -4037,6 +4377,78 @@ def run_stage5e_self_test() -> int:
         f"POLL/LMP clocks altered in ota_mac_complete: {mc_items[13:]}"
     )
 
+    # A page train on the peripheral LAP blocks the preamble of the next central
+    # packet. The completion has to move to the empty gap at the start of that train.
+    early_poll = dict(p_poll_real)
+    early_poll["ts_ns"] = 100_000_000
+    early_poll["clock_28"] = s9_clk0
+    page_ids = []
+    for k, ts_id in enumerate((1_300_000_000, 1_306_000_000, 1_310_000_000, 1_313_000_000)):
+        page_ids.append({
+            **p_poll_real,
+            "ts_ns": ts_id,
+            "lap": 0xADE9FC,
+            "uap": 0xDB,
+            "is_id_pkt": True,
+            "hec_ok": False,
+            "crc_ok": False,
+            "pkt_type": "ID",
+            "pkt_type_id": 0,
+            "clock_28": 0,
+            "hdr18": 0,
+            "payload_bytes": b"",
+            "crc16_bytes": b"",
+            "rf_ch": 5 + k,
+        })
+    late_poll = dict(p_poll_real)
+    late_poll["ts_ns"] = 1_315_000_000
+    late_poll["clock_28"] = (s9_clk0 + 4000) & 0x0FFFFFFC
+    page_fhs_raw = build_fhs_rawdata(
+        0x848C7E, 0xF6, 0xDB, 1, (s9_clk0 >> 2) & 0x03FFFFFF, master_nap=0xE00A
+    )
+    page_fhs = {
+        **real_fhs_pkt,
+        "ts_ns": 1_314_000_000,
+        "lap": 0xADE9FC,
+        "uap": 0xDB,
+        "hdr18": struct.unpack("<I", page_fhs_raw[:3] + b"\x00")[0] & 0x3FFFF,
+        "payload_bytes": page_fhs_raw[3:21],
+        "crc16_bytes": page_fhs_raw[21:23],
+    }
+    page_out = SIM_DATA_DIR / "_test_stage9_page_mac_complete.bttrp"
+    write_ellisys_bredr_bttrp(
+        [early_poll, *page_ids, page_fhs, late_poll],
+        page_out,
+        bootstrap_piconet=False,
+        master_nap_by_lap={0x848C7E: 0xE00A, 0xADE9FC: 0x648F},
+        slave_addr=(0x648F, 0xDB, 0xADE9FC),
+        infer_missing_lmp_enc_reqs=False,
+        ota_mac_complete=True,
+        raw_ota=True,
+    )
+    page_items = [l for l in page_out.read_text(encoding="ascii").splitlines() if l.startswith("Item ")]
+    bound = []
+    for ln in page_items:
+        t_item = int(ln.split("time=")[1].split()[0])
+        if 'accesscode="7E 8C 84"' not in ln or 'rawdata="' not in ln:
+            continue
+        raw = bytes.fromhex(ln.split('rawdata="')[1].split('"')[0])
+        if len(raw) < 21 or ((raw[0] >> 3) & 0xF) != 2:
+            continue
+        info = decode_fhs_payload(bytes_to_bits_lsb(raw[3:21]))
+        if (info["nap"], info["uap"], info["lap"] & 0xFFFFFF) == (0x648F, 0xDB, 0xADE9FC):
+            bound.append(t_item)
+    id_times = [
+        int(ln.split("time=")[1].split()[0])
+        for ln in page_items
+        if 'accesscode="FC E9 AD"' in ln and "rawdata=" not in ln
+    ]
+    assert id_times, "Page ID train missing from export"
+    first_id = min(id_times)
+    assert any(first_id - 12_000_000 <= t_b < first_id for t_b in bound), (
+        f"Peripheral FHS not placed before the page train: bound={bound} first_id={first_id}"
+    )
+
     # 6) O(1) GF(2) Single-Bit CRC-16 Syndrome Error Correction (FHS + LMP) & Anti-False-Positive Guard
     fhs_160 = np.concatenate([
         bytes_to_bits_lsb(fhs_real_pager_pay[3:21]),
@@ -4355,9 +4767,10 @@ def main():
             master_nap_by_lap=master_nap_by_lap or None,
             slave_addr=slave_addr,
             infer_missing_lmp_enc_reqs=False,
+            ota_mac_complete=slave_addr is not None and (slave_addr[0] & 0xFFFF) != 0,
             raw_ota=True,
         )
-        print(f"[Ellisys Raw-OTA]  已导出 {n_eb_raw} 个可表示的实收包（不补帧） -> {br_raw_bttrp}")
+        print(f"[Ellisys Raw-OTA]  已导出 {n_eb_raw} 个可表示的实收包 -> {br_raw_bttrp}")
 
     if ble_raw and keep_laps is None:
         all_air, _, meta_list, conns = analyze_stage3_stream(ble_raw)

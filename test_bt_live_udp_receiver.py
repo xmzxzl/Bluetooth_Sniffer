@@ -198,10 +198,15 @@ class CaptureTests(unittest.TestCase):
                     else:
                         self.assertNotIn("pair_addrs", call.kwargs)
                         self.assertEqual(call.kwargs["slave_addr"], (0x200, 2, B))
-                self.assertNotIn("pair_addrs", raw.kwargs)
                 self.assertTrue(raw.kwargs["raw_ota"])
-                for key in ("bootstrap_piconet", "ota_mac_complete", "infer_missing_lmp_enc_reqs"):
-                    self.assertFalse(raw.kwargs[key])
+                self.assertTrue(raw.kwargs["ota_mac_complete"])
+                self.assertFalse(raw.kwargs["bootstrap_piconet"])
+                self.assertFalse(raw.kwargs["infer_missing_lmp_enc_reqs"])
+                if "pair" in opts:
+                    self.assertEqual(raw.kwargs["pair_addrs"], ((0x200, 1, A), (0x200, 2, B)))
+                else:
+                    self.assertNotIn("pair_addrs", raw.kwargs)
+                    self.assertEqual(raw.kwargs["slave_addr"], (0x200, 2, B))
 
 
 if __name__ == "__main__":

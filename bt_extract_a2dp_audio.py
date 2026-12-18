@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import io
 import math
 import os
 import re
@@ -559,15 +560,19 @@ def filter_and_segment_frames(
     if not by_seq:
         return [], total_cid_sdus, 0
 
-    ks = sorted(by_seq.keys())
-    raw_runs: List[List[RtpFrame]] = [[by_seq[ks[0]]]]
-    for k in ks[1:]:
-        if k - raw_runs[-1][-1].seq > max_seq_gap:
-            raw_runs.append([by_seq[k]])
+    # Missing sequence numbers must not stay in one codec stream: a hard splice
+    # of SBC/AAC across a hole is a waveform step, heard as a click.
+    ordered = sorted(by_seq.values(), key=lambda fr: (fr.t_sec, fr.seq))
+    raw_runs: List[List[RtpFrame]] = [[ordered[0]]]
+    for fr in ordered[1:]:
+        prev = raw_runs[-1][-1]
+        if ((fr.seq - prev.seq) & 0xFFFF) == 1:
+            raw_runs[-1].append(fr)
         else:
-            raw_runs[-1].append(by_seq[k])
+            raw_runs.append([fr])
+    del max_seq_gap  # Kept for callers; any missing frame starts a new piece.
 
-    valid_runs = [r for r in raw_runs if len(r) >= 3]
+    valid_runs = [r for r in raw_runs if len(r) >= 2]
     if not valid_runs:
         valid_runs = raw_runs
     return valid_runs, total_cid_sdus, len(by_seq)
@@ -610,7 +615,7 @@ def decode_stream_with_ffmpeg(
         "-i",
         "pipe:0",
         "-f",
-        "s16le",
+        "wav",
         "-acodec",
         "pcm_s16le",
         "pipe:1",
@@ -619,7 +624,8 @@ def decode_stream_with_ffmpeg(
     if res.returncode != 0:
         err = res.stderr.decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"ffmpeg PCM decode failed (rc={res.returncode}): {err}")
-    return res.stdout, 0, 0
+    with wave.open(io.BytesIO(res.stdout), "rb") as w:
+        return w.readframes(w.getnframes()), w.getframerate(), w.getnchannels()
 
 
 def analyze_wav(wav_path: str) -> Tuple[int, int, float, float, float]:
@@ -638,6 +644,94 @@ def analyze_wav(wav_path: str) -> Tuple[int, int, float, float, float]:
     return sr, ch, nframes / max(1, sr), peak, rms_db
 
 
+def rtp_step_samples(frames: List[RtpFrame]) -> int:
+    """Median RTP timestamp step of sequence-consecutive frames, in samples."""
+    steps: List[int] = []
+    ordered = sorted(frames, key=lambda fr: (fr.t_sec, fr.seq))
+    for prev, nxt in zip(ordered, ordered[1:]):
+        if ((nxt.seq - prev.seq) & 0xFFFF) != 1:
+            continue
+        delta = (nxt.ts - prev.ts) & 0xFFFFFFFF
+        if 32 <= delta <= 16384:
+            steps.append(delta)
+    if not steps:
+        return 1024
+    steps.sort()
+    return steps[len(steps) // 2]
+
+
+def rtp_gap_samples(
+    prev: RtpFrame, nxt: RtpFrame, step: int, sample_rate: int, max_gap_sec: float
+) -> int:
+    """Silence samples between the end of `prev` and the start of `nxt`."""
+    end_ts = (prev.ts + step) & 0xFFFFFFFF
+    dts = (nxt.ts - end_ts) & 0xFFFFFFFF
+    if 0 < dts < 0x80000000:
+        gap = dts
+    else:
+        gap = max(0, int(round((nxt.t_sec - prev.t_sec) * sample_rate)) - step)
+    return max(0, min(int(gap), int(max_gap_sec * sample_rate)))
+
+
+def fade_pcm_edges(pcm: bytes, channels: int, fade_in: int, fade_out: int) -> bytes:
+    """Cosine-free linear fade so a splice against silence is not a step."""
+    if not pcm or channels <= 0 or (fade_in <= 0 and fade_out <= 0):
+        return pcm
+    samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float64)
+    n = len(samples) // channels
+    if n <= 0:
+        return pcm
+    fade_in = max(0, min(int(fade_in), n // 2))
+    fade_out = max(0, min(int(fade_out), n // 2))
+    if fade_in:
+        ramp = np.linspace(0.0, 1.0, fade_in, endpoint=False)
+        for ch_i in range(channels):
+            samples[ch_i : fade_in * channels : channels] *= ramp
+    if fade_out:
+        ramp = np.linspace(1.0, 0.0, fade_out, endpoint=False)
+        base = (n - fade_out) * channels
+        for ch_i in range(channels):
+            samples[base + ch_i : base + fade_out * channels : channels] *= ramp
+    return np.clip(np.round(samples), -32768, 32767).astype(np.int16).tobytes()
+
+
+def stitch_pcm_runs(
+    pcm_runs: List[Tuple[List[RtpFrame], bytes]],
+    sample_rate: int,
+    channels: int,
+    max_silence_gap_sec: float = 10.0,
+) -> bytes:
+    """Join decoded runs with timestamp-sized silence and a short edge fade."""
+    if not pcm_runs:
+        return b""
+    step = rtp_step_samples([fr for run, _ in pcm_runs for fr in run])
+    fade_n = max(1, int(round(0.002 * sample_rate)))
+    out = bytearray()
+    for idx, (run, pcm) in enumerate(pcm_runs):
+        gap = 0
+        if idx:
+            gap = rtp_gap_samples(pcm_runs[idx - 1][0][-1], run[0], step, sample_rate, max_silence_gap_sec)
+        fade_out = 0
+        if idx + 1 < len(pcm_runs):
+            nxt_gap = rtp_gap_samples(run[-1], pcm_runs[idx + 1][0][0], step, sample_rate, max_silence_gap_sec)
+            fade_out = min(fade_n, nxt_gap) if nxt_gap else 0
+        fade_in = min(fade_n, gap) if gap else 0
+        if fade_in or fade_out:
+            pcm = fade_pcm_edges(pcm, channels, fade_in, fade_out)
+        if gap:
+            out.extend(b"\x00" * (gap * channels * 2))
+        out.extend(pcm)
+    return bytes(out)
+
+
+def write_pcm_wav(path: str, pcm: bytes, sample_rate: int, channels: int) -> None:
+    with wave.open(path, "wb") as w:
+        w.setnchannels(channels)
+        w.setsampwidth(2)
+        w.setframerate(sample_rate)
+        w.writeframes(pcm)
+
+
 def write_full_timeline_wav(
     ffmpeg_bin: str,
     runs: List[List[RtpFrame]],
@@ -647,37 +741,20 @@ def write_full_timeline_wav(
     out_wav: str,
     max_silence_gap_sec: float = 10.0,
 ) -> None:
-    """Decode all valid segments and stitch them with silence preserving RTP timestamp gaps."""
+    """Decode each contiguous RTP run and stitch with faded silence at holes."""
     runs_by_time = sorted(runs, key=lambda r: r[0].t_sec)
-    pcm_chunks: List[bytes] = []
-    prev_end_ts: Optional[int] = None
-    prev_end_t: Optional[float] = None
-    bytes_per_sample = ch * 2
-
+    decoded: List[Tuple[List[RtpFrame], bytes]] = []
     for run in runs_by_time:
-        if prev_end_ts is not None and prev_end_t is not None:
-            dts = (run[0].ts - prev_end_ts) & 0xFFFFFFFF
-            if dts < 0x80000000:
-                gap_sec = dts / float(sr)
-            else:
-                gap_sec = max(0.0, run[0].t_sec - prev_end_t)
-            gap_sec = max(0.0, min(max_silence_gap_sec, gap_sec))
-            gap_samples = int(round(gap_sec * sr))
-            if gap_samples > 0:
-                pcm_chunks.append(b"\x00" * (gap_samples * bytes_per_sample))
-
         stream_bytes = build_codec_stream(run, codec)
         pcm, _, _ = decode_stream_with_ffmpeg(ffmpeg_bin, stream_bytes, codec, out_wav=None)
-        pcm_chunks.append(pcm)
-        prev_end_ts = (run[-1].ts + 1024) & 0xFFFFFFFF
-        prev_end_t = run[-1].t_sec
-
-    with wave.open(out_wav, "wb") as w:
-        w.setnchannels(ch)
-        w.setsampwidth(2)
-        w.setframerate(sr)
-        for chunk in pcm_chunks:
-            w.writeframes(chunk)
+        if pcm:
+            decoded.append((run, pcm))
+    write_pcm_wav(
+        out_wav,
+        stitch_pcm_runs(decoded, sr, ch, max_silence_gap_sec),
+        sr,
+        ch,
+    )
 
 
 def _parse_bttrp_line_info(line: str, uap: int) -> Optional[dict]:
@@ -1264,6 +1341,23 @@ def run_self_test() -> int:
             w.writeframes(stereo)
         sr, ch, dur, peak, rms_db = analyze_wav(wav_path)
         assert sr == 48000 and ch == 2 and abs(dur - 0.1) < 1e-3 and -16.0 < rms_db < -14.0
+
+        # A missing RTP sequence must become silence with faded edges, not a hard splice.
+        def rtp(seq: int, ts: int) -> RtpFrame:
+            return RtpFrame(seq / 100.0, 0, 96, seq, ts, b"", True)
+
+        step = rtp_step_samples([rtp(1, 0), rtp(2, 1024), rtp(4, 3072), rtp(5, 4096)])
+        assert step == 1024, step
+        assert rtp_gap_samples(rtp(2, 1024), rtp(4, 3072), step, 48000, 10.0) == 1024
+        loud = np.full(8, 16000, dtype=np.int16).tobytes()
+        faded = np.frombuffer(fade_pcm_edges(loud, 1, 2, 2), dtype=np.int16)
+        assert faded[0] == 0 and faded[-1] < 16000 and faded[3] == 16000, faded.tolist()
+        joined = stitch_pcm_runs(
+            [([rtp(2, 1024)], loud), ([rtp(4, 3072)], loud)], 48000, 1, 10.0
+        )
+        pcm = np.frombuffer(joined, dtype=np.int16)
+        assert len(pcm) == 8 + 1024 + 8, len(pcm)
+        assert pcm[8] == 0 and pcm[8 + 1023] == 0
 
         # 4. Verify hec_bt, build_dm1_rawdata, and repair_bttrp_for_ellisys_audio
         def make_br_line(t_ns: int, clk: int, seqn: int, llid: int, pay: bytes) -> str:

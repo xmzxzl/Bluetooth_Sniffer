@@ -1148,6 +1148,7 @@ def run_receiver(args: argparse.Namespace) -> int:
 
         n_w = write_wireshark_bredr_pcap(br_pkts, br_pcap)
         n_e = write_hybrid(br_pkts, br_bttrp)
+        raw_roles = {"pair_addrs": (pair_bd_a, pair_bd_b)} if pair_arg else {"slave_addr": slave_addr}
         n_eraw = write_ellisys_bredr_bttrp(
             br_pkts,
             br_raw_bttrp,
@@ -1155,13 +1156,13 @@ def run_receiver(args: argparse.Namespace) -> int:
             bootstrap_piconet=False,
             keep_encrypted=keep_enc,
             master_nap_by_lap=master_nap_by_lap or None,
-            slave_addr=slave_addr,
             infer_missing_lmp_enc_reqs=False,
-            ota_mac_complete=False,
+            ota_mac_complete=True,
             raw_ota=True,
+            **raw_roles,
         )
         print(f"  -> Wireshark DLT=255 ({n_w} pkts): {br_pcap}")
-        print(f"  -> Ellisys Raw-OTA (captured only, no synthetic frames, {n_eraw} pkts): {br_raw_bttrp}")
+        print(f"  -> Ellisys Raw-OTA (captured packets + peripheral address, {n_eraw} pkts): {br_raw_bttrp}")
 
         # Collect ALL complete 3/3 handshakes across repeated disconnect/reconnect cycles
         all_hs: List[Tuple[int, int]] = []

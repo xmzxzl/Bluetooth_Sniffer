@@ -121,10 +121,28 @@ class DecoderTests(unittest.TestCase):
         pkts = decode(frame(B, 0) + poll(A, SLOT, 4))
         bad = dict(pkts[1], hec_ok=False)
         count, lines = export(pkts + [pkts[1], bad], pair_addrs=(A, B), raw_ota=True,
-                              include_hec_fail=True, ota_mac_complete=True)
+                              include_hec_fail=True)
         items = [line for line in lines if line.startswith("Item ")]
         self.assertEqual((count, len(items)), (3, 3))
         self.assertEqual(sum("rawdata=" in line for line in items), 2)
+
+    def test_raw_ota_mac_complete_binds_peripheral_nap(self):
+        pkts = decode(poll(A, 0, 4) + poll(A, 8*SLOT, 12),
+                      clk27_by_lap={A[2]: (A[1], 4, 0)})
+        _, plain = export(pkts, pair_addrs=(A, B), raw_ota=True)
+        self.assertFalse(any("98:76:54:32:1A:BC" in line for line in plain))
+        _, lines = export(pkts, pair_addrs=(A, B), raw_ota=True, ota_mac_complete=True)
+        self.assertIn("Declare bdaddr='12:34:56:78:9A:BC'", lines)
+        found = False
+        for line in lines:
+            raw = line.partition('rawdata="')[2].partition('"')[0]
+            if not raw:
+                continue
+            blob = bytes.fromhex(raw)
+            if len(blob) == 23 and ((blob[0] >> 3) & 0xF) == 2:
+                info = d.decode_fhs_payload(d.bytes_to_bits_lsb(blob[3:21]))
+                found = found or info["bd_addr"] == "98:76:54:32:1A:BC"
+        self.assertTrue(found)
 
     def test_reverse_pair_order_and_tws(self):
         pkts = decode(poll(A, 0, 7, lt=7) + poll(B, SLOT, 6),
