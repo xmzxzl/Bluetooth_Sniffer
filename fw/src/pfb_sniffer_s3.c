@@ -50,8 +50,7 @@
 #define SNF8_REG_BLE_2M_STAT            0x13CU
 
 /* Internal tracker state */
-static uint16_t            g_lo_mhz = 2417U;
-static uint8_t             g_is_48ch = 0U;
+static uint16_t            g_lo_mhz = 2422U;
 static uint8_t             g_has_snf8 = 0U;
 static uint8_t             g_pl_ble_hop_en = 0U;
 static uint32_t            g_hop_aa = 0U;
@@ -242,8 +241,8 @@ static uint8_t count_in_band_channels(uint16_t lo_mhz, const uint8_t chm[5],
     uint8_t ch;
     uint8_t total_used = 0U;
     uint8_t in_band = 0U;
-    int32_t f_min = (int32_t)lo_mhz - (g_is_48ch ? 24 : 15);
-    int32_t f_max = (int32_t)lo_mhz + (g_is_48ch ? 23 : 15);
+    int32_t f_min = (int32_t)lo_mhz - 24;
+    int32_t f_max = (int32_t)lo_mhz + 23;
 
     for (ch = 0U; ch < 37U; ch++) {
         if ((chm[ch >> 3] >> (ch & 7U)) & 1U) {
@@ -859,10 +858,9 @@ void sniffer_s3_clear_dynamic_slots(void)
     reset_eth_rx_parser();
 }
 
-void sniffer_s3_eth_init(uint16_t lo_mhz, uint8_t is_48ch)
+void sniffer_s3_eth_init(uint16_t lo_mhz)
 {
     g_lo_mhz          = lo_mhz;
-    g_is_48ch         = is_48ch ? 1U : 0U;
     g_has_snf8        = (snf_rd(SNF_REG_VERSION) == SNF8_VER_BLE2M_HOP_VAL) ? 1U : 0U;
     g_pl_ble_hop_en   = 0U;
     g_hop_aa          = 0U;
@@ -902,9 +900,8 @@ void sniffer_s3_set_eth_track_enable(uint8_t enable)
         snf_wr(SNF_REG_AA_SLOT(0), SNF_S3_BLE_ADV_AA);
         snf_wr(SNF_REG_AA_ENABLE, snf_rd(SNF_REG_AA_ENABLE) | 0x01U);
     }
-    printf("[SNF-S3] Ethernet BLE closed-loop tracking %s (%uch, LO=%u MHz)\r\n",
+    printf("[SNF-S3] Ethernet BLE closed-loop tracking %s (48ch, LO=%u MHz)\r\n",
            g_eth_track_en ? "ENABLED" : "DISABLED",
-           g_is_48ch ? 48U : 32U,
            (unsigned)g_lo_mhz);
 }
 

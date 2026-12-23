@@ -4,7 +4,7 @@
 ANTSDR-E310 Single-Board Classic Bluetooth BR/EDR Real-Time Hopping Tracker (Stage 5D):
   - Exact Bluetooth Core Spec Vol 2 Part B Section 2.6 Connection Hop Kernel
     (79-ch Basic + AFH remapping + Same-Channel Slave rule)
-  - 3-Profile (32-ch: 2417/2444/2466 MHz) & 2-Profile (48-ch: 2422/2462 MHz)
+  - 2-Profile (48-ch: 2422/2462 MHz) band-switching hysteresis
     hysteresis sub-band selector matching firmware `pfb_hop_tracker.c`
   - Vectorized NumPy CLK[27:7] solver (~0.3 s across all 2,097,152 states!)
   - Instant FHS lock + LMP_set_AFH parser + Stateful Live Acquisition/Tracking Session
@@ -63,12 +63,6 @@ PERM5_BUTTERFLIES = (
 )
 
 # (lo_mhz, ch_min, ch_max, hyst_min, hyst_max)
-PLAN_32CH = (
-    (2417,  0, 30,  0, 29),
-    (2444, 27, 57, 28, 56),
-    (2466, 49, 78, 50, 78),
-)
-
 PLAN_48CH = (
     (2422,  0, 41,  0, 41),
     (2462, 40, 78, 40, 78),
@@ -105,10 +99,6 @@ def select_profile(plan: Tuple[Tuple[int, int, int, int, int], ...], cur_prof: i
             best_dist = dist
             best = idx
     return best
-
-
-def select_profile_32ch(cur_prof: int, rf_ch: int) -> int:
-    return select_profile(PLAN_32CH, cur_prof, rf_ch)
 
 
 def select_profile_48ch(cur_prof: int, rf_ch: int) -> int:
@@ -2103,15 +2093,11 @@ def run_self_test() -> None:
     print("Running Stage 5D Classic BT Hop Tracker Self-Test...")
     rng = np.random.default_rng(20261211)
 
-    # 1. Verify 3-profile (32-ch) & 2-profile (48-ch) hysteresis cover 100% of 0..78
+    # 1. Verify 2-profile (48-ch) hysteresis covers 100% of 0..78
     for ch in range(79):
-        p32 = select_profile_32ch(0, ch)
-        lo32 = PLAN_32CH[p32][0]
-        assert PLAN_32CH[p32][1] <= ch <= PLAN_32CH[p32][2], f"32-ch gap at RF ch {ch}"
-        assert abs((2402 + ch) - lo32) <= 15
         p48 = select_profile_48ch(0, ch)
         assert PLAN_48CH[p48][1] <= ch <= PLAN_48CH[p48][2], f"48-ch gap at RF ch {ch}"
-    print("[Test 1/5] 32-ch (3-profile) & 48-ch (2-profile) hysteresis coverage 79/79 PASS")
+    print("[Test 1/5] 48-ch (2-profile) hysteresis coverage 79/79 PASS")
 
     # 2. Verify Python scalar vs vectorized kernel across 1000 random states (Basic & AFH)
     afh_test = 0

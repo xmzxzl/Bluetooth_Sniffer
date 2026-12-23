@@ -7,8 +7,7 @@
  *   Combines:
  *     - Bluetooth Core Spec Vol 2 Part B Section 2.6 79-ch & AFH Hop Kernel
  *     - AD9361 Hardware RX Fast-Lock Profile Switcher (~35 us switch time):
- *         * 32-ch Plan (current bitstream): 3 profiles (2417 / 2444 / 2466 MHz)
- *         * 48-ch Plan (Stage 6 ready):    2 profiles (2422 / 2462 MHz)
+ *         * 48-ch Plan: 2 profiles (2422 / 2462 MHz)
  *     - Atomic PL CTRL[23:8] LO_MHz synchronization
  *     - 625 us Slot Scheduler & Live "PFBR" DMA Drift-Lock Loop
  ******************************************************************************/
@@ -23,11 +22,10 @@
 struct ad9361_rf_phy;
 #endif
 
-#define PFB_HOP_MAX_PROFILES  3U
+#define PFB_HOP_MAX_PROFILES  2U
 
 typedef enum {
-    PFB_HOP_PLAN_32CH = 0,
-    PFB_HOP_PLAN_48CH = 1
+    PFB_HOP_PLAN_48CH = 0
 } pfb_hop_plan_t;
 
 typedef enum {

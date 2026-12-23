@@ -32,12 +32,6 @@ static const uint8_t s_bank79[79] = {
     61, 63, 65, 67, 69, 71, 73, 75, 77
 };
 
-static const pfb_hop_profile_t s_plan_32ch[3] = {
-    { 2417U,  0U, 30U,  0U, 29U },
-    { 2444U, 27U, 57U, 28U, 56U },
-    { 2466U, 49U, 78U, 50U, 78U }
-};
-
 static const pfb_hop_profile_t s_plan_48ch[2] = {
     { 2422U,  0U, 41U,  0U, 41U },
     { 2462U, 40U, 78U, 40U, 78U }
@@ -140,8 +134,9 @@ uint8_t bt_hop_connection_c(uint32_t uap_lap,
 
 uint8_t pfb_hop_select_profile_plan(pfb_hop_plan_t plan, uint8_t cur_prof, uint8_t rf_ch)
 {
-    const pfb_hop_profile_t *profs = (plan == PFB_HOP_PLAN_48CH) ? s_plan_48ch : s_plan_32ch;
-    uint8_t num_profs = (plan == PFB_HOP_PLAN_48CH) ? 2U : 3U;
+    const pfb_hop_profile_t *profs = s_plan_48ch;
+    uint8_t num_profs = 2U;
+    (void)plan;
     uint8_t best = 0U;
     uint32_t best_dist = 1000U;
     uint8_t p;
@@ -392,8 +387,8 @@ int32_t pfb_hop_init(struct ad9361_rf_phy *phy, pfb_hop_plan_t plan)
     memset(&s_hop, 0, sizeof(s_hop));
     s_hop.phy       = phy;
     s_hop.plan      = plan;
-    s_hop.profs     = (plan == PFB_HOP_PLAN_48CH) ? s_plan_48ch : s_plan_32ch;
-    s_hop.num_profs = (plan == PFB_HOP_PLAN_48CH) ? 2U : 3U;
+    s_hop.profs     = s_plan_48ch;
+    s_hop.num_profs = 2U;
     s_hop.mode      = PFB_HOP_MODE_FIXED;
     s_hop.cur_prof  = 0U;
     s_hop.pin_shift = 1U;

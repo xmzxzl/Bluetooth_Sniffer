@@ -1806,7 +1806,7 @@ def main():
     parser.add_argument("--page-dwell-ms", type=int, default=5, help="Stage 9 SNF9 Page Watch band dwell ms (default 5)")
     parser.add_argument("--page-hold-ms", type=int, default=25, help="Stage 9 SNF9 ID-hit band-lock hold ms (default 25)")
     parser.add_argument("--hop-sweep-ms", type=int, default=200, help="2-band sweep dwell ms during initial lock (0=fixed Profile 0)")
-    parser.add_argument("--hop-prof", type=int, default=-1, choices=[-1, 0, 1, 2], help="Manually select AD9361 Fast-Lock profile (SNF5: 0=2417/1=2444/2=2466; SNF6/7: 0=2422/1=2462 MHz)")
+    parser.add_argument("--hop-prof", type=int, default=-1, choices=[-1, 0, 1], help="Manually select AD9361 Fast-Lock profile (48 MSPS: 0=2422 MHz, 1=2462 MHz)")
     parser.add_argument("--keep-background", action="store_true", help="Keep background Classic/BLE traffic enabled during --track-lap (disables target-only focus)")
     parser.add_argument("--lap-uap", action="append", default=[], help="Known LAP:UAP pair (optional; auto-solved if omitted)")
     parser.add_argument("--master-addr", action="append", default=[], help="Full 48-bit Central BD_ADDR, e.g. 4C:82:0C:37:5F:CA")

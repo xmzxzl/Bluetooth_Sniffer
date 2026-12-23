@@ -39,7 +39,6 @@
 #define SNF5_REG_VERSION                  0x40U  /* RO: 0x534E4635 ("SNF5") / 0x534E4636 ("SNF6") */
 #define SNF5_REG_CH_ENABLE_HI             0x80U  /* RW: [15:0] ch 32..47 enable mask ("SNF6") */
 
-#define SNF5_VER_32CH                     0x534E4635U
 #define SNF6_VER_48CH                     0x534E4636U
 #define SNF7_VER_48CH_HOP                 0x534E4637U
 #define SNF8_VER_BLE2M_HOP                0x534E4638U
@@ -120,10 +119,9 @@
 uint64_t bt_lap_to_sync_word(uint32_t lap);
 
 /**
- * Query PL sniffer hardware VERSION register ("SNF5"=32ch, "SNF6"=48ch).
+ * Query PL sniffer hardware VERSION register ("SNF6".."SNFA", 48 MSPS).
  */
 uint32_t sniffer_s5_get_version(void);
-uint8_t  sniffer_s5_is_48ch(void);
 uint8_t  sniffer_s5_has_pl_hop(void);
 uint8_t  sniffer_s5_has_ble_2m_hop(void);
 uint8_t  sniffer_s5_has_page_watch(void);
@@ -134,8 +132,8 @@ void     sniffer_s5_set_dsp_ctrl(uint32_t ctrl_val);
 uint32_t sniffer_s5_get_dsp_stat(void);
 
 /**
- * Initialize Stage 5 / Stage 6 Dual-Mode PL Sniffer (`ver=SNF5` 32ch or `SNF6` 48ch).
- *   - lo_mhz:       AD9361 RX LO frequency (e.g., 2417 -> RF Ch 0..30)
+ * Initialize 48 MSPS Dual-Mode PL Sniffer (`SNF6`..`SNFA`, 48-Ch 1M + 24-Ch 2M).
+ *   - lo_mhz:       AD9361 RX LO frequency (e.g., 2422 -> RF Ch 0..43)
  *   - env_thresh:   Minimum |I|+|Q| burst envelope (e.g., 600)
  *   - ble_en:       1 to enable BLE ("PFBS"), 0 for Classic BR/EDR only
  *   - br_en:        1 to enable Classic BR/EDR ("PFBR")

@@ -121,7 +121,7 @@ int32_t sniffer_s3_run_tracking_capture(struct axi_dmac *rx_dmac,
 /* -------------------------------------------------------------------------- */
 /* Stage 7 / Ethernet Streaming Closed-Loop Integration API (Zero FPGA Edit)  */
 /* -------------------------------------------------------------------------- */
-void    sniffer_s3_eth_init(uint16_t lo_mhz, uint8_t is_48ch);
+void    sniffer_s3_eth_init(uint16_t lo_mhz);
 void    sniffer_s3_set_eth_track_enable(uint8_t enable);
 uint8_t sniffer_s3_is_eth_track_enabled(void);
 void    sniffer_s3_set_pl_ble_hop_enable(uint8_t enable);

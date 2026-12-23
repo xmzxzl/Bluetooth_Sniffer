@@ -648,8 +648,7 @@ static void eth_handle_udp_cmd(pfb_eth_ctx_t *ctx,
         const char *ver_s = sniffer_s5_has_snf10_dsp() ? "SNF10"
                           : (sniffer_s5_has_page_watch() ? "SNF9"
                           : (sniffer_s5_has_ble_2m_hop() ? "SNF8"
-                          : (sniffer_s5_has_pl_hop() ? "SNF7"
-                          : (sniffer_s5_is_48ch() ? "SNF6" : "SNF5"))));
+                          : (sniffer_s5_has_pl_hop() ? "SNF7" : "SNF6")));
         snprintf(ack, sizeof(ack), "ACK %s SPEED=%u",
                  ver_s,
                  (unsigned)ctx->link_speed);
@@ -1227,7 +1226,7 @@ int32_t sniffer_s5_eth_stream_run(struct axi_dmac *rx_dmac,
            (unsigned)udp_port, (duration_ms == 0U) ? "INFINITE (send UDP STOP to exit)" : "TIMED");
     printf("[ETH-STREAM] Run on PC: python bt_live_udp_receiver.py --board-ip 192.168.1.10\r\n");
 
-    sniffer_s3_eth_init(sniffer_s5_is_48ch() ? 2422U : 2417U, sniffer_s5_is_48ch());
+    sniffer_s3_eth_init(2422U);
     sniffer_s3_set_eth_track_enable(1U);
     if (sniffer_s5_has_ble_2m_hop()) {
         sniffer_s3_set_pl_ble_hop_enable(0U);

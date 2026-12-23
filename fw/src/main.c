@@ -231,13 +231,13 @@ AD9361_InitParam default_init_param = {
 	0,		//ensm_enable_pin_pulse_mode_enable *** adi,ensm-enable-pin-pulse-mode-enable
 	0,		//ensm_enable_txnrx_control_enable *** adi,ensm-enable-txnrx-control-enable
 	/* LO Control */
-	2417000000ULL,	//rx_synthesizer_frequency_hz *** adi,rx-synthesizer-frequency-hz
+	2422000000ULL,	//rx_synthesizer_frequency_hz *** adi,rx-synthesizer-frequency-hz
 	2400000000UL,	//tx_synthesizer_frequency_hz *** adi,tx-synthesizer-frequency-hz
 	1,				//tx_lo_powerdown_managed_enable *** adi,tx-lo-powerdown-managed-enable
-	/* Rate & BW Control */
-	{1024000000, 256000000, 128000000, 64000000, 32000000, 32000000}, // rx_path_clock_frequencies[6]
-	{1024000000, 128000000, 128000000, 64000000, 32000000, 32000000}, // tx_path_clock_frequencies[6]
-	32000000,//rf_rx_bandwidth_hz *** adi,rf-rx-bandwidth-hz
+	/* Rate & BW Control (Exact 0-ppm 48.000 MSPS 1R1T clock tree, BBPLL = 1152 MHz) */
+	{1152000000, 576000000, 192000000, 96000000, 48000000, 48000000}, // rx_path_clock_frequencies[6]
+	{1152000000, 288000000, 96000000, 96000000, 48000000, 48000000}, // tx_path_clock_frequencies[6]
+	48000000,//rf_rx_bandwidth_hz *** adi,rf-rx-bandwidth-hz
 	18000000,//rf_tx_bandwidth_hz *** adi,rf-tx-bandwidth-hz
 	/* RF Port Control */
 	0,		//rx_rf_port_input_select *** adi,rx-rf-port-input-select
@@ -522,33 +522,6 @@ AD9361_InitParam default_init_param = {
 #endif
 };
 
-AD9361_RXFIRConfig rx_fir_config = {	// BPF PASSBAND 3/20 fs to 1/4 fs
-	3, // rx
-	0, // rx_gain
-	1, // rx_dec
-	{
-		-4, -6, -37, 35, 186, 86, -284, -315,
-			107, 219, -4, 271, 558, -307, -1182, -356,
-			658, 157, 207, 1648, 790, -2525, -2553, 748,
-			865, -476, 3737, 6560, -3583, -14731, -5278, 14819,
-			14819, -5278, -14731, -3583, 6560, 3737, -476, 865,
-			748, -2553, -2525, 790, 1648, 207, 157, 658,
-			-356, -1182, -307, 558, 271, -4, 219, 107,
-			-315, -284, 86, 186, 35, -37, -6, -4,
-			0, 0, 0, 0, 0, 0, 0, 0,
-			0, 0, 0, 0, 0, 0, 0, 0,
-			0, 0, 0, 0, 0, 0, 0, 0,
-			0, 0, 0, 0, 0, 0, 0, 0,
-			0, 0, 0, 0, 0, 0, 0, 0,
-			0, 0, 0, 0, 0, 0, 0, 0,
-			0, 0, 0, 0, 0, 0, 0, 0,
-			0, 0, 0, 0, 0, 0, 0, 0
-		}, // rx_coef[128]
-	64, // rx_coef_size
-	{0, 0, 0, 0, 0, 0}, //rx_path_clks[6]
-	0 // rx_bandwidth
-};
-
 /* 48 MSPS Wideband LPF + BBF Equalizer RX FIR (64-tap Type-II symmetric, dec=2)
  * Clock chain after enable: BBPLL=1152 -> ADC=576 -> Dec3=192 -> HB2(bypass)=192
  *                           -> HB1=96 -> RX FIR(dec=2)=48.000 MSPS (0-ppm).
@@ -676,58 +649,36 @@ int main(void)
 	default_init_param.digital_interface_tune_fir_disable = 1;
 #endif
 
-	uint8_t pfb_is_48ch = sniffer_s5_is_48ch();
 	uint8_t pfb_has_pl_hop = sniffer_s5_has_pl_hop();
 	uint8_t pfb_has_snf8 = sniffer_s5_has_ble_2m_hop();
-	if (pfb_is_48ch) {
-		/* Stage 6 / 7 / 8: Exact 0-ppm 48.000 MSPS 1R1T clock tree (BBPLL = 1152 MHz) */
-		default_init_param.rx_path_clock_frequencies[0] = 1152000000UL;
-		default_init_param.rx_path_clock_frequencies[1] =  576000000UL;
-		default_init_param.rx_path_clock_frequencies[2] =  192000000UL;
-		default_init_param.rx_path_clock_frequencies[3] =   96000000UL;
-		default_init_param.rx_path_clock_frequencies[4] =   48000000UL;
-		default_init_param.rx_path_clock_frequencies[5] =   48000000UL;
-		default_init_param.tx_path_clock_frequencies[0] = 1152000000UL;
-		default_init_param.tx_path_clock_frequencies[1] =  288000000UL;
-		default_init_param.tx_path_clock_frequencies[2] =   96000000UL;
-		default_init_param.tx_path_clock_frequencies[3] =   96000000UL;
-		default_init_param.tx_path_clock_frequencies[4] =   48000000UL;
-		default_init_param.tx_path_clock_frequencies[5] =   48000000UL;
-		default_init_param.rf_rx_bandwidth_hz           =   48000000UL;
-		default_init_param.rx_synthesizer_frequency_hz  = 2422000000ULL;
-		if (pfb_has_pl_hop) {
-			/* Keep PL pin drive off during initial AD9361 SPI calibration, enable Pin-Ctrl */
-			Xil_Out32(PFB_SNIFFER_BASEADDR + SNF7_REG_HOP_CTRL, (55U << 24) | (32U << 16) | 0x68U);
-			if (pfb_has_snf8) {
-				Xil_Out32(PFB_SNIFFER_BASEADDR + SNF8_REG_BLE_HOP_CTRL, 0U);
-			}
-			default_init_param.rx_fastlock_pincontrol_enable = 1;
-			if (pfb_has_snf8) {
-				printf("[STAGE8] Detected PL SNF8 (48-Ch 1M + 24-Ch 2M + PL Classic/BLE Hop): AD9361 -> 48.000 MSPS / 48 MHz BW / Fast-Lock Pin-Ctrl\r\n");
-			} else {
-				printf("[STAGE7] Detected PL SNF7 (48-Ch + PL Hardware Hop): AD9361 -> 48.000 MSPS / 48 MHz BW / Fast-Lock Pin-Ctrl\r\n");
-			}
-		} else {
-			printf("[STAGE6] Detected PL SNF6 (48-Ch): AD9361 -> 48.000 MSPS / 48 MHz BW / LO=2422 MHz\r\n");
+	if (pfb_has_pl_hop) {
+		/* Keep PL pin drive off during initial AD9361 SPI calibration, enable Pin-Ctrl */
+		Xil_Out32(PFB_SNIFFER_BASEADDR + SNF7_REG_HOP_CTRL, (55U << 24) | (32U << 16) | 0x68U);
+		if (pfb_has_snf8) {
+			Xil_Out32(PFB_SNIFFER_BASEADDR + SNF8_REG_BLE_HOP_CTRL, 0U);
 		}
+		default_init_param.rx_fastlock_pincontrol_enable = 1;
+		if (pfb_has_snf8) {
+			printf("[SNF] Detected 48-Ch 1M + 24-Ch 2M + PL Classic/BLE Hop: AD9361 -> 48.000 MSPS / 48 MHz BW / Fast-Lock Pin-Ctrl\r\n");
+		} else {
+			printf("[SNF] Detected 48-Ch + PL Hardware Hop: AD9361 -> 48.000 MSPS / 48 MHz BW / Fast-Lock Pin-Ctrl\r\n");
+		}
+	} else {
+		printf("[SNF] Detected 48-Ch PL: AD9361 -> 48.000 MSPS / 48 MHz BW / LO=2422 MHz\r\n");
 	}
 
 	ad9361_init(&ad9361_phy, &default_init_param);
 
 	ad9361_set_tx_fir_config(ad9361_phy, tx_fir_config);
-	if (pfb_is_48ch) {
-		status = ad9361_set_rx_fir_config(ad9361_phy, rx_fir_48m_dec2_config);
-		if (status == 0) {
-			status = ad9361_set_rx_fir_en_dis(ad9361_phy, 1);
-		}
-		if (status == 0) {
-			printf("[RXFIR] Enabled 64-tap dec=2 wideband LPF+EQ (96->48 MSPS, 0..22 MHz flat, >=51 dB stopband)\r\n");
-		} else {
-			printf("[RXFIR][WARN] Failed to enable 48M dec=2 RX FIR (err=%"PRIi32"), keeping RX FIR bypassed\r\n",
-			       status);
-		}
+	status = ad9361_set_rx_fir_config(ad9361_phy, rx_fir_48m_dec2_config);
+	if (status == 0) {
+		status = ad9361_set_rx_fir_en_dis(ad9361_phy, 1);
+	}
+	if (status == 0) {
+		printf("[RXFIR] Enabled 64-tap dec=2 wideband LPF+EQ (96->48 MSPS, 0..22 MHz flat, >=51 dB stopband)\r\n");
 	} else {
-		ad9361_set_rx_fir_config(ad9361_phy, rx_fir_config);
+		printf("[RXFIR][WARN] Failed to enable 48M dec=2 RX FIR (err=%"PRIi32"), keeping RX FIR bypassed\r\n",
+		       status);
 	}
 
 #ifdef FMCOMMS5
@@ -742,7 +693,7 @@ int main(void)
 	default_init_param.gpio_sync.number = -1;
 	default_init_param.gpio_cal_sw1.number = -1;
 	default_init_param.gpio_cal_sw2.number = -1;
-	default_init_param.rx_synthesizer_frequency_hz = 2417000000UL;
+	default_init_param.rx_synthesizer_frequency_hz = 2422000000UL;
 	default_init_param.tx_synthesizer_frequency_hz = 2300000000UL;
 
 	rx_adc_init.base = AD9361_RX_1_BASEADDR;
@@ -751,7 +702,7 @@ int main(void)
 	ad9361_init(&ad9361_phy_b, &default_init_param);
 
 	ad9361_set_tx_fir_config(ad9361_phy_b, tx_fir_config);
-	ad9361_set_rx_fir_config(ad9361_phy_b, rx_fir_config);
+	ad9361_set_rx_fir_config(ad9361_phy_b, rx_fir_48m_dec2_config);
 #endif
 	status = axi_dmac_init(&tx_dmac, &tx_dmac_init);
 	if (status < 0) {
@@ -1089,9 +1040,9 @@ int main(void)
 #ifndef SNF5_USE_ETH_LIVE
 #define SNF5_USE_ETH_LIVE 1
 #endif
-	if (sniffer_s5_init(pfb_is_48ch ? 2422U : 2417U, 700, 1, 1, 0, 4) == 0) {
-	    /* Stage 5D / 6: Calibrate AD9361 RX Fast-Lock (32ch: 2417/2444/2466, 48ch: 2422/2462 MHz) */
-	    pfb_hop_init(ad9361_phy, pfb_is_48ch ? PFB_HOP_PLAN_48CH : PFB_HOP_PLAN_32CH);
+	if (sniffer_s5_init(2422U, 700, 1, 1, 0, 4) == 0) {
+	    /* Calibrate AD9361 RX Fast-Lock 2-profile plan (48 MSPS: 2422 / 2462 MHz) */
+	    pfb_hop_init(ad9361_phy, PFB_HOP_PLAN_48CH);
 	    /* Optional dedicated high-tolerance Slot 2 (for weak-SNR target up to 4-bit AC err) */
 	    sniffer_s5_set_br_lap(2, 0x375FCA, 1);
 

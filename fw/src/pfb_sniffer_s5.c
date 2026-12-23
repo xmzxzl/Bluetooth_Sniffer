@@ -80,14 +80,6 @@ uint32_t sniffer_s5_get_version(void)
     return snf5_rd(SNF5_REG_VERSION);
 }
 
-uint8_t sniffer_s5_is_48ch(void)
-{
-    uint32_t ver = snf5_rd(SNF5_REG_VERSION);
-    return (ver == SNF6_VER_48CH || ver == SNF7_VER_48CH_HOP ||
-            ver == SNF8_VER_BLE2M_HOP || ver == SNF9_VER_PAIR_PAGE ||
-            ver == SNF10_VER_DSP_IQ) ? 1U : 0U;
-}
-
 uint8_t sniffer_s5_has_pl_hop(void)
 {
     uint32_t ver = snf5_rd(SNF5_REG_VERSION);
@@ -150,25 +142,20 @@ int32_t sniffer_s5_init(uint16_t lo_mhz, uint32_t env_thresh,
                         uint8_t edr_phase_en, uint8_t max_ac_err)
 {
     uint32_t ver = snf5_rd(SNF5_REG_VERSION);
-    uint8_t is48;
     uint8_t is7;
     uint8_t is8;
     uint8_t is9;
     uint8_t is10;
-    int half_span;
     int rf_min;
     int rf_max;
 
-    if (ver != SNF5_VER_32CH && ver != SNF6_VER_48CH &&
+    if (ver != SNF6_VER_48CH &&
         ver != SNF7_VER_48CH_HOP && ver != SNF8_VER_BLE2M_HOP &&
         ver != SNF9_VER_PAIR_PAGE && ver != SNF10_VER_DSP_IQ) {
-        printf("[SNF-S5][ERROR] Unexpected VERSION=0x%08lX (expected SNF5..SNFA)!\r\n",
+        printf("[SNF][ERROR] Unexpected VERSION=0x%08lX (expected SNF6..SNFA)!\r\n",
                (unsigned long)ver);
         return -1;
     }
-    is48 = (ver == SNF6_VER_48CH || ver == SNF7_VER_48CH_HOP ||
-            ver == SNF8_VER_BLE2M_HOP || ver == SNF9_VER_PAIR_PAGE ||
-            ver == SNF10_VER_DSP_IQ) ? 1U : 0U;
     is7  = (ver == SNF7_VER_48CH_HOP || ver == SNF8_VER_BLE2M_HOP ||
             ver == SNF9_VER_PAIR_PAGE || ver == SNF10_VER_DSP_IQ) ? 1U : 0U;
     is8  = (ver == SNF8_VER_BLE2M_HOP || ver == SNF9_VER_PAIR_PAGE ||
@@ -177,9 +164,7 @@ int32_t sniffer_s5_init(uint16_t lo_mhz, uint32_t env_thresh,
 
     snf5_wr(SNF5_REG_ENV_THRESH, env_thresh & 0x1FFFFU);
     snf5_wr(SNF5_REG_CH_ENABLE,  0xFFFFFFFFU);
-    if (is48) {
-        snf5_wr(SNF5_REG_CH_ENABLE_HI, 0x0000FFFFU);
-    }
+    snf5_wr(SNF5_REG_CH_ENABLE_HI, 0x0000FFFFU);
     snf5_wr(SNF5_REG_AA_SLOT(0), 0x8E89BED6U);
     snf5_wr(SNF5_REG_AA_ENABLE,  ble_en ? 0x01U : 0x00U);
 
@@ -201,18 +186,16 @@ int32_t sniffer_s5_init(uint16_t lo_mhz, uint32_t env_thresh,
                   | (ble_en        ? 1U : 0U);
     snf5_wr(SNF5_REG_CTRL, ctrl);
 
-    half_span = is48 ? 24 : 16;
-    rf_min = (int)lo_mhz - half_span - 2402;
-    rf_max = (int)lo_mhz + (half_span - 1) - 2402;
+    rf_min = (int)lo_mhz - 24 - 2402;
+    rf_max = (int)lo_mhz + 23 - 2402;
     if (rf_min < 0) rf_min = 0;
     if (rf_max > 78) rf_max = 78;
 
     is9  = (ver == SNF9_VER_PAIR_PAGE || is10) ? 1U : 0U;
-    printf("[SNF-%s] Dual-Mode %u-Ch ALL-MAC Sniffer READY! ver=%s, LO=%u MHz (BR RF Ch %d..%d), "
+    printf("[SNF-%s] Dual-Mode 48-Ch ALL-MAC Sniffer READY! ver=%s, LO=%u MHz (BR RF Ch %d..%d), "
            "BLE=%u%s, BR/EDR=%u (%s, Promisc=ALL-MAC), max_err=%u\r\n",
-           is10 ? "S10" : (is9 ? "S9" : (is8 ? "S8" : (is7 ? "S7" : (is48 ? "S6" : "S5")))),
-           is48 ? 48U : 32U,
-           is10 ? "SNF10" : (is9 ? "SNF9" : (is8 ? "SNF8" : (is7 ? "SNF7" : (is48 ? "SNF6" : "SNF5")))),
+           is10 ? "S10" : (is9 ? "S9" : (is8 ? "S8" : (is7 ? "S7" : "S6"))),
+           is10 ? "SNF10" : (is9 ? "SNF9" : (is8 ? "SNF8" : (is7 ? "SNF7" : "SNF6"))),
            (unsigned)lo_mhz, rf_min, rf_max,
            (unsigned)ble_en,
            (is8 && ble_en) ? "(1M+2M)" : "",
