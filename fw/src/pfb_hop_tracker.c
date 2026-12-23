@@ -1085,3 +1085,33 @@ void pfb_hop_format_page_stat(char *out, uint32_t cap)
 #endif
     snprintf(out, cap, "ACK HOP PAGESTAT unsupported=1 pair_only=%u", (unsigned)s_hop.pair_only);
 }
+
+int32_t pfb_hop_set_rx_fir(uint8_t en)
+{
+#if !defined(PFB_HOP_HOST_TEST) && !defined(PFB_ETH_HOST_TEST)
+    if (!s_hop.phy) {
+        return -1;
+    }
+    return ad9361_set_rx_fir_en_dis(s_hop.phy, en ? 1U : 0U);
+#else
+    (void)en;
+    return 0;
+#endif
+}
+
+int32_t pfb_hop_get_rx_fir(uint8_t *en)
+{
+    if (!en) {
+        return -1;
+    }
+#if !defined(PFB_HOP_HOST_TEST) && !defined(PFB_ETH_HOST_TEST)
+    if (!s_hop.phy) {
+        *en = 0U;
+        return -1;
+    }
+    return ad9361_get_rx_fir_en_dis(s_hop.phy, en);
+#else
+    *en = 1U;
+    return 0;
+#endif
+}

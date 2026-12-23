@@ -4,6 +4,7 @@
 
 - 48 通道，1 MHz 间隔，用于 Classic BR/EDR 和 BLE 1M
 - 24 通道，2 MHz 间隔，用于 BLE 2M
+- AD9361 48 MSPS 宽带 RX FIR 默认使能（64 阶 Type-II 对称、`dec=2` 替代半带抽取，`ADC=576 -> Dec3=192 -> HB2(旁路)=192 -> HB1=96 -> RX FIR(÷2)=48 MSPS`；通带 `0..22 MHz` 平坦度 `-0.40..+0.12 dB`，混叠阻带 `25.8..48 MHz` 抑制 `<= -51.7 dB`），支持通过 UDP 命令 `RXFIR 0` / `RXFIR 1` / `RXFIR` 在线开关与查询
 - BLE 接入地址容错、40 信道跳频、`BLE TRACK` / `BLE HOP` / `BLE AA`
 - Classic 跳频、双向 Page Watch、`phy=5` Complex IQ
 

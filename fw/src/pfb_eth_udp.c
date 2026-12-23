@@ -748,6 +748,28 @@ static void eth_handle_udp_cmd(pfb_eth_ctx_t *ctx,
             snprintf(ack, sizeof(ack), "ACK THRESH %lu", thr);
             eth_send_udp_to(ctx, src_mac, src_ip, src_port, (const uint8_t *)ack, (uint16_t)strlen(ack));
         }
+    } else if (strncmp(cmd, "RXFIR", 5) == 0) {
+        unsigned en = 0U;
+        uint8_t cur = 0U;
+        if (cmd[5] == ' ' && sscanf(cmd + 6, "%u", &en) == 1) {
+            int32_t rc = pfb_hop_set_rx_fir(en ? 1U : 0U);
+            if (rc == 0) {
+                (void)pfb_hop_get_rx_fir(&cur);
+                printf("[ETH] Live RXFIR switch: en=%u\r\n", (unsigned)cur);
+                snprintf(ack, sizeof(ack), "ACK RXFIR %u", (unsigned)cur);
+            } else {
+                snprintf(ack, sizeof(ack), "ERR RXFIR %ld", (long)rc);
+            }
+            eth_send_udp_to(ctx, src_mac, src_ip, src_port, (const uint8_t *)ack, (uint16_t)strlen(ack));
+        } else {
+            int32_t rc = pfb_hop_get_rx_fir(&cur);
+            if (rc == 0) {
+                snprintf(ack, sizeof(ack), "ACK RXFIR %u", (unsigned)cur);
+            } else {
+                snprintf(ack, sizeof(ack), "ERR RXFIR %ld", (long)rc);
+            }
+            eth_send_udp_to(ctx, src_mac, src_ip, src_port, (const uint8_t *)ack, (uint16_t)strlen(ack));
+        }
     } else if (strncmp(cmd, "HOP ", 4) == 0) {
         const char *sub = cmd + 4;
         if (strncmp(sub, "PROF ", 5) == 0) {

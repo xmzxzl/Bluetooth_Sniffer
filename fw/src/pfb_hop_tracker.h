@@ -114,4 +114,8 @@ uint8_t pfb_hop_is_tracking(void);
 void    pfb_hop_format_stat(char *out, uint32_t cap, uint64_t now_ns);
 void    pfb_hop_format_page_stat(char *out, uint32_t cap);
 
+/* AD9361 RX FIR runtime toggle/query for live A/B comparison */
+int32_t pfb_hop_set_rx_fir(uint8_t en);
+int32_t pfb_hop_get_rx_fir(uint8_t *en);
+
 #endif /* PFB_HOP_TRACKER_H_ */

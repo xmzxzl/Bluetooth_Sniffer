@@ -549,6 +549,38 @@ AD9361_RXFIRConfig rx_fir_config = {	// BPF PASSBAND 3/20 fs to 1/4 fs
 	0 // rx_bandwidth
 };
 
+/* 48 MSPS Wideband LPF + BBF Equalizer RX FIR (64-tap Type-II symmetric, dec=2)
+ * Clock chain after enable: BBPLL=1152 -> ADC=576 -> Dec3=192 -> HB2(bypass)=192
+ *                           -> HB1=96 -> RX FIR(dec=2)=48.000 MSPS (0-ppm).
+ * Specs: sum(coef)=65536 (0.00 dB DC @ rx_gain=0), 0..22 MHz within -0.40..+0.12 dB,
+ *        25.8..48 MHz aliasing stopband <= -51.7 dB. */
+AD9361_RXFIRConfig rx_fir_48m_dec2_config = {
+	3, // rx (RX1 & RX2)
+	0, // rx_gain (0 dB; hardware divides by 2^16)
+	2, // rx_dec (96 -> 48 MSPS)
+	{
+		     9,    103,    102,    -93,   -178,     85,    264,    -69,
+		  -366,     40,    486,      6,   -629,    -75,    797,    176,
+		  -997,   -318,   1237,    518,  -1534,   -804,   1916,   1228,
+		 -2445,  -1905,   3271,   3155,  -4872,  -6278,  10005,  29933,
+		 29933,  10005,  -6278,  -4872,   3155,   3271,  -1905,  -2445,
+		  1228,   1916,   -804,  -1534,    518,   1237,   -318,   -997,
+		   176,    797,    -75,   -629,      6,    486,     40,   -366,
+		   -69,    264,     85,   -178,    -93,    102,    103,      9,
+			0, 0, 0, 0, 0, 0, 0, 0,
+			0, 0, 0, 0, 0, 0, 0, 0,
+			0, 0, 0, 0, 0, 0, 0, 0,
+			0, 0, 0, 0, 0, 0, 0, 0,
+			0, 0, 0, 0, 0, 0, 0, 0,
+			0, 0, 0, 0, 0, 0, 0, 0,
+			0, 0, 0, 0, 0, 0, 0, 0,
+			0, 0, 0, 0, 0, 0, 0, 0
+	}, // rx_coef[128]
+	64, // rx_coef_size
+	{1152000000UL, 576000000UL, 192000000UL, 192000000UL, 96000000UL, 48000000UL}, // rx_path_clks[6]
+	48000000UL // rx_bandwidth
+};
+
 AD9361_TXFIRConfig tx_fir_config = {	// BPF PASSBAND 3/20 fs to 1/4 fs
 	3, // tx
 	-6, // tx_gain
@@ -683,7 +715,20 @@ int main(void)
 	ad9361_init(&ad9361_phy, &default_init_param);
 
 	ad9361_set_tx_fir_config(ad9361_phy, tx_fir_config);
-	ad9361_set_rx_fir_config(ad9361_phy, rx_fir_config);
+	if (pfb_is_48ch) {
+		status = ad9361_set_rx_fir_config(ad9361_phy, rx_fir_48m_dec2_config);
+		if (status == 0) {
+			status = ad9361_set_rx_fir_en_dis(ad9361_phy, 1);
+		}
+		if (status == 0) {
+			printf("[RXFIR] Enabled 64-tap dec=2 wideband LPF+EQ (96->48 MSPS, 0..22 MHz flat, >=51 dB stopband)\r\n");
+		} else {
+			printf("[RXFIR][WARN] Failed to enable 48M dec=2 RX FIR (err=%"PRIi32"), keeping RX FIR bypassed\r\n",
+			       status);
+		}
+	} else {
+		ad9361_set_rx_fir_config(ad9361_phy, rx_fir_config);
+	}
 
 #ifdef FMCOMMS5
 #ifdef LINUX_PLATFORM
