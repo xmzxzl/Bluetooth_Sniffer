@@ -111,6 +111,7 @@ class CaptureTests(unittest.TestCase):
                     self.assertEqual(parts, [first, last])
 
     def capture(self, packets, firmware="SNF10", **options):
+        options.setdefault("no_timestamp", True)
         args = argparse.Namespace(
             board_ip="127.0.0.1", board_port=5000, local_port=0, duration=0,
             out_prefix=str(self.base), lap=None, lap_uap=[], max_err=4,
@@ -254,6 +255,19 @@ class CaptureTests(unittest.TestCase):
         with redirect_stdout(out):
             framer._check_live_lmp_handshake(fr)
         self.assertIn("LMP_au_rand CAUGHT!", out.getvalue())
+
+    def test_output_prefix_appends_timestamp_by_default(self):
+        with patch.object(rx, "parse_dualmode_stream", return_value=([], b"")):
+            with patch("bt_bredr_decoder.time.strftime", return_value="20261224_164853"):
+                _, log = self.capture([datagram(1, frame(A, 1))], pair=PAIR, no_timestamp=False)
+        expected = self.base.parent / f"{self.base.name}_20261224_164853.bin"
+        self.assertTrue(expected.exists(), log)
+        self.assertIn(expected.name, log)
+        # Idempotent if prefix already ends with _YYYYMMDD_HHMMSS
+        self.assertEqual(
+            rx.append_timestamp_suffix(self.base.parent / "br_test_20261224_164853"),
+            self.base.parent / "br_test_20261224_164853",
+        )
 
 
 if __name__ == "__main__":

@@ -46,6 +46,7 @@ from bt_bredr_decoder import (
     PCAP_MAGIC_NS,
     PFBR_MAGIC,
     PFBS_MAGIC,
+    append_timestamp_suffix,
     bt_whiten,
     build_br_hdr3,
     build_fhs_rawdata,
@@ -622,6 +623,8 @@ def run_receiver(args: argparse.Namespace) -> int:
     out_base = Path(args.out_prefix)
     if not out_base.is_absolute():
         out_base = SCRIPT_DIR / out_base
+    if not getattr(args, "no_timestamp", False):
+        out_base = append_timestamp_suffix(out_base)
     out_base.parent.mkdir(parents=True, exist_ok=True)
     uap_extra, master_nap_by_lap, esco_len_by_lt, slave_addr = parse_cli_args_helpers(
         getattr(args, "master_addr", []),
@@ -1365,6 +1368,7 @@ def _run_ble_option_a_selftest() -> int:
         local_port=rx_port,
         duration=0.8,
         out_prefix="sim_data/stage3_ble_udp_selftest",
+        no_timestamp=True,
         lap=None,
         lap_uap=[],
         ble_en=None,
@@ -1445,6 +1449,7 @@ def run_self_test() -> int:
         local_port=rx_port,
         duration=1.2,
         out_prefix="sim_data/stage5_udp_selftest",
+        no_timestamp=True,
         lap=None,
         lap_uap=lap_uap,
         ble_en=None,
@@ -1539,6 +1544,7 @@ def _run_stage10_iq_selftest() -> int:
         local_port=rx_port,
         duration=0.8,
         out_prefix="sim_data/stage10_iq_udp_selftest",
+        no_timestamp=True,
         lap=None,
         track_lap=None,
         track_uap=None,
@@ -1657,6 +1663,7 @@ def _run_stage9_pair_selftest() -> int:
         local_port=rx_port,
         duration=0.8,
         out_prefix=out_pref,
+        no_timestamp=True,
         pair=["E0:0A:F6:84:8C:7E", "64:8F:DB:AD:E9:FC"],
         bin_scope="pair",
         split_mb=0,
@@ -1771,6 +1778,7 @@ def _run_br_hotswitch_selftest() -> int:
         local_port=rx_port,
         duration=0.8,
         out_prefix="sim_data/stage7_br_hotswitch_selftest",
+        no_timestamp=True,
         lap=None,
         track_lap="AUTO",
         track_uap=None,
@@ -1823,6 +1831,7 @@ def main():
     parser.add_argument("--local-port", type=int, default=5000, help="Local PC UDP bind port (default 5000)")
     parser.add_argument("--duration", type=float, default=0.0, help="Capture duration in seconds (0 = until Ctrl+C)")
     parser.add_argument("--out-prefix", type=str, default="sim_data/live_capture", help="Output file prefix")
+    parser.add_argument("--no-timestamp", action="store_true", help="Do not append _YYYYMMDD_HHMMSS timestamp suffix to output filenames")
     parser.add_argument("--lap", type=str, default=None, help="Hot-load Classic target LAP into Slot 2 (e.g. 0x375FCA)")
     parser.add_argument("--track-lap", type=str, default=None, help="Enable single-board 79-ch tracker for target LAP (6 hex digits) or AUTO")
     parser.add_argument("--track-uap", type=str, default=None, help="Optional known UAP for --track-lap (e.g. 0x33)")
