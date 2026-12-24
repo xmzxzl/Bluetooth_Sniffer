@@ -144,6 +144,49 @@ class DecoderTests(unittest.TestCase):
                 found = found or info["bd_addr"] == "98:76:54:32:1A:BC"
         self.assertTrue(found)
 
+    def test_raw_ota_mac_complete_real_fhs_after_periph_sniff(self):
+        # Early central connection -> 4s peripheral-as-master sniff stretch -> 15ms gap
+        # -> Page ID train -> real Central->Peripheral FHS -> new Central POLL.
+        # Must anchor a Role-Switch right before the new Central POLL so Ellisys does
+        # not fall back to xx:xx:UAP:LAP on the bare real FHS.
+        chunks = [
+            poll(A, 0, 4),
+            poll(A, 8 * SLOT, 12),
+        ]
+        for k in range(12):
+            t_s = 1_000_000_000 + k * 64_000_000
+            chunks.append(poll(B, t_s, (100 + k * 204) & 0x0FFFFFFC))
+        t_page = 1_000_000_000 + 11 * 64_000_000 + 15_000_000
+        for k in range(8):
+            chunks.append(frame(B, t_page + k * 1_250_000, seq=10 + k))
+        t_fhs = t_page + 8 * 1_250_000
+        t_new = t_fhs + 2 * SLOT
+        chunks.append(fhs(t_fhs, 2000))
+        chunks.append(poll(A, t_new, 2004))
+        pkts = decode(
+            b"".join(chunks),
+            clk27_by_lap={A[2]: (A[1], 2004, t_new), B[2]: (B[1], 100, 1_000_000_000)},
+        )
+        _, lines = export(pkts, pair_addrs=(A, B), raw_ota=True, ota_mac_complete=True)
+        items = [l for l in lines if l.startswith("Item ")]
+        fhs_entries = []
+        for ln in items:
+            raw = ln.partition('rawdata="')[2].partition('"')[0]
+            if not raw:
+                continue
+            blob = bytes.fromhex(raw)
+            if len(blob) == 23 and ((blob[0] >> 3) & 0xF) == 2:
+                t_i = int(ln.split("time=")[1].split()[0])
+                info = d.decode_fhs_payload(d.bytes_to_bits_lsb(blob[3:21]))
+                fhs_entries.append((t_i, blob[0], info["bd_addr"]))
+        # No bare NAP-less real FHS (hdr0 == 0x10) should remain; Role-Switch must cover t_new.
+        self.assertFalse(any(h0 == 0x10 for _, h0, _ in fhs_entries), fhs_entries)
+        periph_fhs_times = [t_i for t_i, _, addr in fhs_entries if addr == "98:76:54:32:1A:BC"]
+        self.assertTrue(
+            any(t_new - 12_000_000 <= t_p < t_new for t_p in periph_fhs_times),
+            f"Expected Role-Switch Peripheral FHS before t_new={t_new}, got {fhs_entries}",
+        )
+
     def test_reverse_pair_order_and_tws(self):
         pkts = decode(poll(A, 0, 7, lt=7) + poll(B, SLOT, 6),
                       clk27_by_lap={A[2]: (A[1], 7, 0), B[2]: (B[1], 6, SLOT)})

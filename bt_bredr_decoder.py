@@ -2340,15 +2340,20 @@ def write_ellisys_bredr_bttrp(
             last_mc_ts_raw = -10_000_000_000
 
             def _anchor_before_page(p_ai, inc_pni, t_prev):
-                """Return (pkt, clk, include_poll_null, t_cand) with a free 10.7 ms preamble.
+                """Return (pkt, clk, include_poll_null, t_cand) with a clean Role-Switch anchor.
 
-                When the page train sits in that preamble, move the completion to the
-                first packet of the train. t_prev is the previous central packet, if any.
+                When a real Central->Peripheral FHS sits right before `p_ai`, anchor directly
+                at `p_ai` so the 13-frame Role-Switch supersedes that NAP-less FHS (Ellisys
+                would otherwise start a new xx:xx:UAP:LAP connection on the bare FHS).
+                Otherwise, if a slave-only page train occupies the 10.7 ms preamble, walk
+                backwards to the start of that contiguous train.
                 """
                 clk_i = int(p_ai["clock_28"]) & 0x0FFFFFFF
                 dt_i = 0 if inc_pni == 0 else (8 + (clk_i & 2))
                 t_cand = int(p_ai["ts_ns"]) - dt_i * 312500
                 anchor_clk = (clk_i - dt_i) & 0x0FFFFFFF
+                if _has_real_fhs_near(ota_mc_lap, int(p_ai["ts_ns"])):
+                    return p_ai, anchor_clk, inc_pni, t_cand
                 blockers = [
                     pk for pk in filtered
                     if t_cand - 10_700_000 <= int(pk["ts_ns"]) < t_cand
@@ -2358,25 +2363,21 @@ def write_ellisys_bredr_bttrp(
                 )
                 if not slave_only:
                     return p_ai, anchor_clk, inc_pni, t_cand
-                if t_prev is None:
-                    run = [pk for pk in filtered if t_cand - 10_700_000 <= int(pk["ts_ns"]) < t_cand]
-                    if not run:
-                        return None
-                    lead = min(run, key=lambda pk: int(pk["ts_ns"]))
-                    guard = 0
-                    while guard < 100000:
-                        guard += 1
-                        earlier = [
-                            pk for pk in filtered
-                            if int(lead["ts_ns"]) - 10_700_000 <= int(pk["ts_ns"]) < int(lead["ts_ns"])
-                        ]
-                        if not earlier:
-                            break
-                        lead = min(earlier, key=lambda pk: int(pk["ts_ns"]))
-                else:
-                    lead = next((pk for pk in filtered if t_prev < int(pk["ts_ns"]) < int(p_ai["ts_ns"])), None)
-                    if lead is None:
-                        return None
+                lead = min(blockers, key=lambda pk: int(pk["ts_ns"]))
+                guard = 0
+                while guard < 100000:
+                    guard += 1
+                    t_cur_lead = int(lead["ts_ns"])
+                    lo_bound = t_cur_lead - 10_700_000
+                    if t_prev is not None and lo_bound <= t_prev:
+                        lo_bound = t_prev + 1
+                    earlier = [
+                        pk for pk in filtered
+                        if lo_bound <= int(pk["ts_ns"]) < t_cur_lead
+                    ]
+                    if not earlier:
+                        break
+                    lead = min(earlier, key=lambda pk: int(pk["ts_ns"]))
                 t_lead = int(lead["ts_ns"])
                 if not _mac_preamble_free(t_lead):
                     return None
@@ -4438,15 +4439,22 @@ def run_stage5e_self_test() -> int:
         info = decode_fhs_payload(bytes_to_bits_lsb(raw[3:21]))
         if (info["nap"], info["uap"], info["lap"] & 0xFFFFFF) == (0x648F, 0xDB, 0xADE9FC):
             bound.append(t_item)
-    id_times = [
+    poll_times = [
         int(ln.split("time=")[1].split()[0])
         for ln in page_items
-        if 'accesscode="FC E9 AD"' in ln and "rawdata=" not in ln
+        if 'accesscode="7E 8C 84"' in ln and 'rawdata="89' in ln
     ]
-    assert id_times, "Page ID train missing from export"
-    first_id = min(id_times)
-    assert any(first_id - 12_000_000 <= t_b < first_id for t_b in bound), (
-        f"Peripheral FHS not placed before the page train: bound={bound} first_id={first_id}"
+    assert poll_times, "Central POLL missing from page MAC-complete export"
+    late_poll_t = max(poll_times)
+    assert any(late_poll_t - 12_000_000 <= t_b < late_poll_t for t_b in bound), (
+        f"Peripheral FHS not placed right before late POLL: bound={bound} late_poll_t={late_poll_t}"
+    )
+    bare_fhs_after_bound = [
+        ln for ln in page_items
+        if 'accesscode="FC E9 AD"' in ln and 'rawdata="10 ' in ln
+    ]
+    assert not bare_fhs_after_bound, (
+        f"Bare NAP-less real FHS should be superseded by Role-Switch: {bare_fhs_after_bound}"
     )
 
     # 6) O(1) GF(2) Single-Bit CRC-16 Syndrome Error Correction (FHS + LMP) & Anti-False-Positive Guard
