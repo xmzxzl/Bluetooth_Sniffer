@@ -256,18 +256,16 @@ class CaptureTests(unittest.TestCase):
             framer._check_live_lmp_handshake(fr)
         self.assertIn("LMP_au_rand CAUGHT!", out.getvalue())
 
-    def test_output_prefix_appends_timestamp_by_default(self):
+    def test_output_prefix_uses_timestamp_folder_by_default(self):
         with patch.object(rx, "parse_dualmode_stream", return_value=([], b"")):
-            with patch("bt_bredr_decoder.time.strftime", return_value="20261224_164853"):
+            with patch("bt_bredr_decoder.time.strftime", return_value="20261224_165258"):
                 _, log = self.capture([datagram(1, frame(A, 1))], pair=PAIR, no_timestamp=False)
-        expected = self.base.parent / f"{self.base.name}_20261224_164853.bin"
+        expected = self.base.parent / "20261224_165258" / f"{self.base.name}.bin"
         self.assertTrue(expected.exists(), log)
-        self.assertIn(expected.name, log)
-        # Idempotent if prefix already ends with _YYYYMMDD_HHMMSS
-        self.assertEqual(
-            rx.append_timestamp_suffix(self.base.parent / "br_test_20261224_164853"),
-            self.base.parent / "br_test_20261224_164853",
-        )
+        self.assertIn(str(expected), log)
+        # Idempotent if parent folder is already YYYYMMDD_HHMMSS
+        nested = self.base.parent / "20261224_165258" / "br_test"
+        self.assertEqual(rx.apply_timestamp_dir(nested), nested)
 
 
 if __name__ == "__main__":

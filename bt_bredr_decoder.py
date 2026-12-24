@@ -4834,11 +4834,11 @@ def read_clock_log(path: Path):
     return history
 
 
-def append_timestamp_suffix(out_base: Path) -> Path:
-    """Append local `_YYYYMMDD_HHMMSS` suffix to `out_base` unless already present."""
-    if re.search(r"_\d{8}_\d{6}$", out_base.name):
+def apply_timestamp_dir(out_base: Path) -> Path:
+    """Place outputs inside a local `YYYYMMDD_HHMMSS` subfolder unless already inside one."""
+    if re.fullmatch(r"\d{8}_\d{6}", out_base.parent.name):
         return out_base
-    return out_base.with_name(f"{out_base.name}_{time.strftime('%Y%m%d_%H%M%S')}")
+    return out_base.parent / time.strftime("%Y%m%d_%H%M%S") / out_base.name
 
 
 def main():
@@ -4862,7 +4862,7 @@ def main():
     parser.add_argument("--start-sec", type=float, default=None, help="Only keep BR/EDR packets at or after this relative time (seconds)")
     parser.add_argument("--end-sec", type=float, default=None, help="Only keep BR/EDR packets at or before this relative time (seconds)")
     parser.add_argument("--out-prefix", type=str, default="sim_data/stage5_dualmode", help="Output file prefix")
-    parser.add_argument("--no-timestamp", action="store_true", help="Do not append _YYYYMMDD_HHMMSS timestamp suffix to output filenames")
+    parser.add_argument("--no-timestamp", action="store_true", help="Do not place outputs into a YYYYMMDD_HHMMSS timestamp subfolder")
     parser.add_argument(
         "--log-level",
         type=str,
@@ -4924,7 +4924,8 @@ def main():
     if not out_base.is_absolute():
         out_base = SCRIPT_DIR / out_base
     if not args.no_timestamp:
-        out_base = append_timestamp_suffix(out_base)
+        out_base = apply_timestamp_dir(out_base)
+    out_base.parent.mkdir(parents=True, exist_ok=True)
 
     print("\n================ Stage 5 Classic Bluetooth BR/EDR 解码汇总 ================")
     checks = br_check_stats(br_pkts)
