@@ -85,6 +85,18 @@ class DecoderTests(unittest.TestCase):
         self.assertFalse(pkts[0]["clk27_exact"])
         self.assertEqual([p["clock_28"] for p in pkts if p["pkt_type"] == "POLL"], [2008, 4944, 22])
 
+    def test_delayed_fhs_anchor_auto_aligns_two_slots(self):
+        # Simulate a retransmitted/pre-latched Page FHS whose CLK[27:2] lags the true
+        # air clock by -2 slots (and +0.25 slot jitter) before the new connection begins.
+        data = fhs(0, 1000) + b"".join(
+            poll(A, (2 + 2 * k) * SLOT + SLOT // 4, 1004 + 2 * k) for k in range(8)
+        )
+        pkts = decode(data)
+        polls = [p for p in pkts if p["lap"] == A[2]]
+        self.assertEqual(len(polls), 8)
+        self.assertTrue(all(p["hec_ok"] and p["clk27_exact"] for p in polls))
+        self.assertEqual([p["clock_28"] for p in polls], [(1004 + 2 * k) * 2 for k in range(8)])
+
     def test_live_history_unsorted_and_wrap(self):
         first, second = 0x7FFFFFF, 0x12345
         history = {A[2]: [(A[1], second, 10*SLOT), (A[1], first, 0)]}

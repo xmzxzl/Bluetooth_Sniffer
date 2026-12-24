@@ -3343,6 +3343,60 @@ def parse_dualmode_stream(
     for ck in range(64):
         mask = bt_whiten(np.zeros(7, dtype=np.int32), ck)
         seeds[2 ^ sum(int(mask[i+3]) << i for i in range(4))].append(ck)
+    from bt_classic_hop_tracker import bt_hop_connection as _bt_hop_conn_fhs
+
+    def _align_fhs_anchor(t_fhs: int, m_lap: int, m_uap: int, m_clk27_1: int):
+        """Verify an FHS CLK[27:1] anchor against immediately following frames of `m_lap`.
+
+        During Paging, retransmitted or pre-latched FHS frames can carry a CLK[27:2] that
+        lags the air timestamp by +-1..2 slots (or half a slot). Score candidate slot
+        offsets by actual HEC pass rate + Basic-79 hop channel hits so a delayed FHS never
+        corrupts the whitening seed of the subsequent connection.
+        """
+        follow = []
+        for x in br_frames:
+            tx = int(x["ts_ns"])
+            if tx <= t_fhs:
+                continue
+            if tx > t_fhs + 2_000_000_000:
+                break
+            if (x["lap"] & 0xFFFFFF) == m_lap and len(x.get("pay_bytes", b"")) >= 8:
+                hdr54_x = bytes_to_bits_lsb(x["pay_bytes"][:8])[4:58]
+                hdr18_x, _ = fec13_decode(hdr54_x)
+                follow.append((tx, int(x["rf_ch"]), hdr18_x))
+                if len(follow) >= 32:
+                    break
+        if not follow:
+            return t_fhs, m_clk27_1, 0, 0, 0
+
+        ul = ((m_uap & 0xFF) << 24) | (m_lap & 0xFFFFFF)
+        best_key = None
+        best_res = (t_fhs, m_clk27_1, 0, 0, len(follow))
+        for d_slot in (0, 2, -2, 1, -1, 4, -4):
+            c_base = (m_clk27_1 + d_slot) & 0x07FFFFFF
+            hec_hits = 0
+            hop_hits = 0
+            first_hit = None
+            for tx, rf_x, hdr18_x in follow:
+                sd = int(round((tx - t_fhs) / 625000.0))
+                c_x = (c_base + sd) & 0x07FFFFFF
+                hw_x = bt_whiten(hdr18_x, c_x & 0x3F)
+                if np.array_equal(bt_hec_crc8(hw_x[:10], m_uap), hw_x[10:18]):
+                    hec_hits += 1
+                    if _bt_hop_conn_fhs(ul, c_x, afh_en=False) == rf_x:
+                        hop_hits += 1
+                    if first_hit is None:
+                        first_hit = (tx, c_x)
+            key = (hec_hits, hop_hits, 1 if d_slot == 0 else 0, -abs(d_slot))
+            if best_key is None or key > best_key:
+                best_key = key
+                if d_slot == 0 or first_hit is None:
+                    best_res = (t_fhs, c_base, d_slot, hec_hits, len(follow))
+                else:
+                    # Snap to first HEC-verified frame when offset != 0 to also remove half-slot jitter
+                    best_res = (first_hit[0], first_hit[1], d_slot, hec_hits, len(follow))
+        return best_res
+
     for fr in br_frames:
         raw_p = fr.get("pay_bytes", b"")
         if len(raw_p) < 30:
@@ -3373,11 +3427,21 @@ def parse_dualmode_stream(
             m_uap = finfo["uap"] & 0xFF
             m_clk27_1 = (finfo["clk27_2"] << 1) & 0x07FFFFFF
             if m_lap not in (BT_GIAC_LAP, BT_LIAC_LAP) and uap_by_lap.get(m_lap, m_uap) == m_uap:
-                anchors.setdefault(m_lap, {}).setdefault(int(fr["ts_ns"]), (m_uap, m_clk27_1))
+                t_anc, c_anc, d_used, hec_ok_n, follow_n = _align_fhs_anchor(
+                    int(fr["ts_ns"]), m_lap, m_uap, m_clk27_1
+                )
+                if follow_n >= 5 and hec_ok_n < max(2, follow_n // 4) and m_lap in anchors:
+                    print(
+                        f"[FHS-Anchor][SKIP] LAP=0x{m_lap:06X} UAP=0x{m_uap:02X} "
+                        f"CLK[27:1]=0x{m_clk27_1:07X} failed follow-up HEC ({hec_ok_n}/{follow_n})"
+                    )
+                    continue
+                anchors.setdefault(m_lap, {}).setdefault(t_anc, (m_uap, c_anc))
                 uap_by_lap[m_lap] = m_uap
+                align_note = f", aligned {d_used:+d} slots ({hec_ok_n}/{follow_n} HEC)" if d_used != 0 else ""
                 print(
                     f"[FHS-Anchor] LAP=0x{m_lap:06X} UAP=0x{m_uap:02X} -> "
-                    f"Exact CLK[27:1]=0x{m_clk27_1:07X} (from real FHS @ Ch{fr['rf_ch']:02d})"
+                    f"Exact CLK[27:1]=0x{c_anc:07X} (from real FHS @ Ch{fr['rf_ch']:02d}{align_note})"
                 )
 
     if solve_clk27:
