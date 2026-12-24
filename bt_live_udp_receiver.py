@@ -241,10 +241,12 @@ class LiveStreamFramer:
         hop_session: Optional[ClassicHopTrackSession] = None,
         pair_laps: Optional[set] = None,
         bin_writer: Optional["RotatingBinWriter"] = None,
+        show_detail: bool = True,
     ):
         self.buf = bytearray()
         self.pair_laps = pair_laps
         self.bin_writer = bin_writer
+        self.show_detail = bool(show_detail)
         self.resync = False
         self.uap_map = dict(uap_map)
         self.pipe = pipe
@@ -344,15 +346,17 @@ class LiveStreamFramer:
                 st["sres_ts"] = ts_ns
                 st["sres_hex"] = hx
         elif op == 15 and len(body) >= 2:
-            print(
-                f"[BR-LIVE] LAP=0x{lap:06X} Ch{fr['rf_ch']:02d} | "
-                f"LMP_encryption_mode_req (mode={body[1]})"
-            )
+            if self.show_detail:
+                print(
+                    f"[BR-LIVE] LAP=0x{lap:06X} Ch{fr['rf_ch']:02d} | "
+                    f"LMP_encryption_mode_req (mode={body[1]})"
+                )
         elif op == 16 and len(body) >= 2:
-            print(
-                f"[BR-LIVE] LAP=0x{lap:06X} Ch{fr['rf_ch']:02d} | "
-                f"LMP_encryption_key_size_req (size={body[1]}B)"
-            )
+            if self.show_detail:
+                print(
+                    f"[BR-LIVE] LAP=0x{lap:06X} Ch{fr['rf_ch']:02d} | "
+                    f"LMP_encryption_key_size_req (size={body[1]}B)"
+                )
         elif op == 17 and len(body) >= 17:
             hx = body[1:17].hex().upper()
             if hx != st["en_hex"] or (ts_ns - st["start_ts"]) > 2_000_000_000:
@@ -600,6 +604,9 @@ def send_board_cmd(sock: socket.socket, target: Tuple[str, int], cmd: str) -> No
 
 
 def run_receiver(args: argparse.Namespace) -> int:
+    log_level = "all" if getattr(args, "verbose", False) else getattr(args, "log_level", "key")
+    show_detail = log_level in ("detail", "all")
+    show_packets = log_level == "all"
     out_base = Path(args.out_prefix)
     if not out_base.is_absolute():
         out_base = SCRIPT_DIR / out_base
@@ -703,7 +710,8 @@ def run_receiver(args: argparse.Namespace) -> int:
     is_classic_session = br_only or (track_lap_arg is not None) or (pair_addrs_tuple is not None) or (args.br_en == 1 and not ble_only)
     if is_classic_session:
         pending_cmds.extend(["BLE HOP OFF", "BLE TRACK OFF"])
-        print("[BR-RX] Classic BR/EDR hot-switch guard: sending BLE HOP OFF + BLE TRACK OFF + restoring BR mode")
+        if show_detail:
+            print("[BR-RX] Classic BR/EDR hot-switch guard: sending BLE HOP OFF + BLE TRACK OFF + restoring BR mode")
 
     hop_session: Optional[ClassicHopTrackSession] = None
     keep_bg = bool(getattr(args, "keep_background", False)) or (pair_addrs_tuple is not None and not pair_only)
@@ -763,6 +771,7 @@ def run_receiver(args: argparse.Namespace) -> int:
             pair_only=pair_only,
             page_dwell_ms=page_dwell_ms,
             page_hold_ms=page_hold_ms,
+            verbose=show_detail,
         )
         print(
             f"[PAIR-RX] Dual-MAC Page Watch + Dynamic Role Tracker armed: "
@@ -783,7 +792,7 @@ def run_receiver(args: argparse.Namespace) -> int:
             pending_cmds.append(f"LAP 2 {t_lap:06X}")
             print(f"[HOP-RX] Single-board real-time tracker armed for LAP=0x{t_lap:06X}"
                   f"{f' (UAP=0x{t_uap:02X})' if t_uap is not None else ''}, sweep={hop_sweep_ms} ms, focus={focus_target}")
-        hop_session = ClassicHopTrackSession(t_lap, known_uap=t_uap, focus_target=focus_target, async_solve=True)
+        hop_session = ClassicHopTrackSession(t_lap, known_uap=t_uap, focus_target=focus_target, async_solve=True, verbose=show_detail)
         if hop_sweep_ms > 0:
             pending_cmds.append(f"HOP SWEEP {hop_sweep_ms}")
     elif hop_prof >= 0:
@@ -813,8 +822,8 @@ def run_receiver(args: argparse.Namespace) -> int:
     send_board_cmd(sock, target, "HELLO")
 
     bin_writer = RotatingBinWriter(out_base, split_mb=split_mb, split_bytes_override=int(getattr(args, "_split_bytes_override", 0) or 0))
-    framer = LiveStreamFramer(uap_map, pipe=pipe, hop_session=hop_session, pair_laps=pair_laps, bin_writer=bin_writer)
-    reorder = BtudReorderBuffer(lambda data, gap: framer.feed(data, verbose=args.verbose, gap=gap))
+    framer = LiveStreamFramer(uap_map, pipe=pipe, hop_session=hop_session, pair_laps=pair_laps, bin_writer=bin_writer, show_detail=show_detail)
+    reorder = BtudReorderBuffer(lambda data, gap: framer.feed(data, verbose=show_packets, gap=gap))
     sock.settimeout(reorder.timeout)
     board_acked = False
     t_start = time.monotonic()
@@ -834,7 +843,8 @@ def run_receiver(args: argparse.Namespace) -> int:
                     f"CLK27=0x{lk['clk27_1']:07X} Method={lk['method']} "
                     f"Match={lk['hits']}/{lk['total']} ({100.0*lk['confidence']:.1f}%)"
                 )
-            print(f"[HOP-RX] >>> Sending board command: {hcmd}")
+            if hcmd.startswith("HOP TRACK ") or show_detail:
+                print(f"[HOP-RX] >>> Sending board command: {hcmd}")
             send_board_cmd(sock, target, hcmd)
             if hcmd.startswith("HOP TRACK ") and not clkn_prompt_printed:
                 clkn_prompt_printed = True
@@ -881,12 +891,13 @@ def run_receiver(args: argparse.Namespace) -> int:
             if pkt.startswith(b"ACK ") or pkt.startswith(b"ERR "):
                 target = addr  # Track board's active control port automatically
                 ack_txt = pkt.decode("ascii", errors="replace").strip()
-                print(f"[UDP-RX] Board ({addr[0]}:{addr[1]}): {ack_txt}")
+                if show_detail or ack_txt.startswith("ERR "):
+                    print(f"[UDP-RX] Board ({addr[0]}:{addr[1]}): {ack_txt}")
                 if ack_txt.startswith("ACK SNF"):
                     board_acked = True
                 if "SNF10" in ack_txt:
-                    print("[UDP-RX] Detected PL SNF10 (48-Ch 1M+24-Ch 2M + 16-Slot BRAM Pool + 16b Complex IQ + CFO Freeze + 2nd-Order PPM!)")
                     if not snf10_init_armed:
+                        print("[UDP-RX] Detected PL SNF10 (48-Ch 1M+24-Ch 2M + 16-Slot BRAM Pool + 16b Complex IQ + CFO Freeze + 2nd-Order PPM!)")
                         snf10_init_armed = True
                         if req_edr_mode is not None or eff_init_edr:
                             snf10_edr = req_edr_mode if req_edr_mode is not None else 2
@@ -978,7 +989,8 @@ def run_receiver(args: argparse.Namespace) -> int:
                 if hop_session is not None and ack_txt.startswith("ACK HOP STAT "):
                     scmds = hop_session.on_board_stat(ack_txt)
                     for sc in scmds:
-                        print(f"[HOP-RX] >>> Self-healing board command: {sc}")
+                        if show_detail or sc.startswith("HOP TRACK "):
+                            print(f"[HOP-RX] >>> Self-healing board command: {sc}")
                         send_board_cmd(sock, target, sc)
                 while board_acked and pending_cmds:
                     send_board_cmd(sock, target, pending_cmds.pop(0))
@@ -1004,16 +1016,17 @@ def run_receiver(args: argparse.Namespace) -> int:
                 t_last_hop_stat = now
 
             if (now - t_last_stat) >= 2.0:
-                dt = max(now - t_start, 1e-3)
-                kbps = (bin_writer.total_bytes / 1024.0) / dt
-                mode_s = "EDR-IQ" if framer.saw_iq else ("EDR-Phase" if (flags & 1) else "BR-Bits")
-                print(
-                    f"[UDP-RX] t={dt:5.1f}s | UDP={reorder.delivered:6d} (lost={reorder.lost}, "
-                    f"dup/late={reorder.duplicate_or_late}) | "
-                    f"Saved={bin_writer.total_bytes/1024.0:7.1f} KB ({kbps:6.1f} KB/s) | "
-                    f"Mode={mode_s} | BR/EDR={framer.br_count} | BLE={framer.ble_count}"
-                    f"(Data={framer.ble_data_count}, 1M={framer.ble_1m_count}, 2M={framer.ble_2m_count})"
-                )
+                if show_detail:
+                    dt = max(now - t_start, 1e-3)
+                    kbps = (bin_writer.total_bytes / 1024.0) / dt
+                    mode_s = "EDR-IQ" if framer.saw_iq else ("EDR-Phase" if (flags & 1) else "BR-Bits")
+                    print(
+                        f"[UDP-RX] t={dt:5.1f}s | UDP={reorder.delivered:6d} (lost={reorder.lost}, "
+                        f"dup/late={reorder.duplicate_or_late}) | "
+                        f"Saved={bin_writer.total_bytes/1024.0:7.1f} KB ({kbps:6.1f} KB/s) | "
+                        f"Mode={mode_s} | BR/EDR={framer.br_count} | BLE={framer.ble_count}"
+                        f"(Data={framer.ble_data_count}, 1M={framer.ble_1m_count}, 2M={framer.ble_2m_count})"
+                    )
                 t_last_stat = now
     except KeyboardInterrupt:
         print("\n[UDP-RX] Ctrl+C received — stopping capture and exporting files...")
@@ -1098,6 +1111,7 @@ def run_receiver(args: argparse.Namespace) -> int:
         clk27_by_lap=clk27_by_lap or None,
         solve_clk27=getattr(args, "solve_clk27", False),
         filter_laps=keep_laps,
+        verbose=show_detail,
         **({"clock_history": clock_history} if clock_history else {}),
     )
 
@@ -1835,7 +1849,14 @@ def main():
     parser.add_argument("--thresh", type=int, default=None, help="Live update ENV_THRESH")
     parser.add_argument("--wireshark-pipe", action="store_true", help="Stream decoded BR/EDR packets live to Wireshark Named Pipe")
     parser.add_argument("--pipe-name", type=str, default=r"\\.\pipe\bt_sniffer_live", help="Windows Named Pipe path")
-    parser.add_argument("--verbose", action="store_true", help="Print every decoded packet live to console")
+    parser.add_argument(
+        "--log-level",
+        type=str,
+        default="key",
+        choices=["key", "detail", "all"],
+        help="Console output level: key (default: milestones & summary only), detail (periodic stats, board ACKs, AFH polish), all (every decoded packet)",
+    )
+    parser.add_argument("-v", "--verbose", action="store_true", help="Alias for --log-level all (print every decoded packet live)")
     parser.add_argument("--send-stop", action="store_true", help="Send UDP STOP to board when receiver exits")
     parser.add_argument("--self-test", action="store_true", help="Run localhost UDP loopback verification")
     args = parser.parse_args()

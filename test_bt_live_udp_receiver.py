@@ -208,6 +208,20 @@ class CaptureTests(unittest.TestCase):
                     self.assertNotIn("pair_addrs", raw.kwargs)
                     self.assertEqual(raw.kwargs["slave_addr"], (0x200, 2, B))
 
+    def test_log_level_key_vs_detail(self):
+        with patch.object(rx, "parse_dualmode_stream", return_value=([], b"")) as decode:
+            _, key_log = self.capture([datagram(1, frame(A, 1))], pair=PAIR)
+            self.assertFalse(decode.call_args.kwargs["verbose"])
+            self.assertIn("Detected PL SNF10", key_log)
+            self.assertIn("Saved raw stream", key_log)
+            self.assertNotIn("Board (127.0.0.1:5000): ACK SNF10", key_log)
+            self.assertNotIn("hot-switch guard", key_log)
+
+            _, detail_log = self.capture([datagram(1, frame(A, 1))], pair=PAIR, log_level="detail")
+            self.assertTrue(decode.call_args.kwargs["verbose"])
+            self.assertIn("Board (127.0.0.1:5000): ACK SNF10", detail_log)
+            self.assertIn("hot-switch guard", detail_log)
+
 
 if __name__ == "__main__":
     unittest.main()

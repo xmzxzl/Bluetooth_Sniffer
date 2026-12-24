@@ -3310,6 +3310,7 @@ def parse_dualmode_stream(
     start_sec: Optional[float] = None,
     end_sec: Optional[float] = None,
     clock_history: Optional[Dict[int, List[Tuple[int, int, int]]]] = None,
+    verbose: bool = True,
 ) -> Tuple[List[dict], bytes]:
     """Split a mixed DMA byte stream into Classic 'PFBR' frames + BLE 'PFBS' sub-buffer."""
     if uap_by_lap is None:
@@ -3407,7 +3408,7 @@ def parse_dualmode_stream(
         anchors.setdefault(lap, {}).setdefault(int(kt0), (kuap & 0xFF, kclk27 & 0x07FFFFFF))
         uap_by_lap[lap] = kuap & 0xFF
     sources = {(lap, ts): "LOG" for lap, entries in anchors.items() for ts in entries}
-    clk_lock = auto_recover_uap_and_clk(br_frames, uap_by_lap)
+    clk_lock = auto_recover_uap_and_clk(br_frames, uap_by_lap, verbose=verbose)
 
     # Harvest exact 27-bit Master CLK[27:1] from any real CRC-verified FHS frame in the capture
     # Preselect seeds by the four type bits instead of dewhitening 64 times per frame.
@@ -3512,10 +3513,11 @@ def parse_dualmode_stream(
                 sources.setdefault((m_lap, t_anc), "FHS_ALIGNED" if d_used else "FHS")
                 uap_by_lap[m_lap] = m_uap
                 align_note = f", aligned {d_used:+d} slots ({hec_ok_n}/{follow_n} HEC)" if d_used != 0 else ""
-                print(
-                    f"[FHS-Anchor] LAP=0x{m_lap:06X} UAP=0x{m_uap:02X} -> "
-                    f"Exact CLK[27:1]=0x{c_anc:07X} (from real FHS @ Ch{fr['rf_ch']:02d}{align_note})"
-                )
+                if verbose or d_used != 0:
+                    print(
+                        f"[FHS-Anchor] LAP=0x{m_lap:06X} UAP=0x{m_uap:02X} -> "
+                        f"Exact CLK[27:1]=0x{c_anc:07X} (from real FHS @ Ch{fr['rf_ch']:02d}{align_note})"
+                    )
 
     if solve_clk27:
         from bt_classic_hop_tracker import BT_SLOT_NS, solve_clk27_vectorized
@@ -3591,11 +3593,12 @@ def parse_dualmode_stream(
                     anchors[klap] = {t_win: (luap, clk27)}
                     sources[klap, t_win] = "HOP"
                     win_t_s = (t_win - t_stream0) / 1e9
-                    print(
-                        f"[CLK27-Solve] LAP=0x{klap:06X} UAP=0x{luap:02X} -> "
-                        f"CLK[27:1]=0x{clk27:07X} ({method_s}, {hits}/{total} hits, "
-                        f"conf={100*conf:.1f}%, win_t=+{win_t_s:.1f}s)"
-                    )
+                    if verbose:
+                        print(
+                            f"[CLK27-Solve] LAP=0x{klap:06X} UAP=0x{luap:02X} -> "
+                            f"CLK[27:1]=0x{clk27:07X} ({method_s}, {hits}/{total} hits, "
+                            f"conf={100*conf:.1f}%, win_t=+{win_t_s:.1f}s)"
+                        )
                     break
 
     by_lap: Dict[int, List[dict]] = {}
@@ -3616,7 +3619,7 @@ def parse_dualmode_stream(
     decoded_br = []
     n_fr = len(br_frames)
     for i, fr in enumerate(br_frames):
-        if n_fr >= 4000 and i % 4000 == 0:
+        if verbose and n_fr >= 4000 and i % 4000 == 0:
             print(f"[Decode] {i}/{n_fr} Classic frames", flush=True)
         packet = decode_pfbr_frame(
             fr, uap_by_lap,
@@ -3626,7 +3629,7 @@ def parse_dualmode_stream(
         packet.update(bin_offset=fr["bin_offset"], capture_truncated=fr.get("capture_truncated", False),
                       clock_segment=fr["clock_segment"], clock_source=fr["clock_source"])
         decoded_br.append(packet)
-    if n_fr >= 4000:
+    if verbose and n_fr >= 4000:
         print(f"[Decode] {n_fr}/{n_fr} Classic frames", flush=True)
     return decoded_br, bytes(ble_buf)
 
@@ -4850,7 +4853,17 @@ def main():
     parser.add_argument("--start-sec", type=float, default=None, help="Only keep BR/EDR packets at or after this relative time (seconds)")
     parser.add_argument("--end-sec", type=float, default=None, help="Only keep BR/EDR packets at or before this relative time (seconds)")
     parser.add_argument("--out-prefix", type=str, default="sim_data/stage5_dualmode", help="Output file prefix")
+    parser.add_argument(
+        "--log-level",
+        type=str,
+        default="key",
+        choices=["key", "detail", "all"],
+        help="Console output level: key (default: milestones & summary), detail (progress + first 25 pkts), all (every pkt)",
+    )
+    parser.add_argument("-v", "--verbose", action="store_true", help="Alias for --log-level all")
     args = parser.parse_args()
+    log_level = "all" if args.verbose else args.log_level
+    show_detail = log_level in ("detail", "all")
 
     if args.self_test_5e:
         import sys as _sys
@@ -4891,6 +4904,7 @@ def main():
         start_sec=args.start_sec,
         end_sec=args.end_sec,
         clock_history=history,
+        verbose=show_detail,
     )
 
     if keep_laps is not None:
@@ -4917,18 +4931,20 @@ def main():
         print(f"发现的 Classic 设备列表 ({len(lap_hist)} 台): " + " | ".join(devs))
     if t_hist:
         print(f"HEC 通过包类型分布: {dict(t_hist.most_common())}")
-    for idx, p in enumerate(br_pkts):
-        if idx >= 25:
-            print(f"  ... (已省略其余 {len(br_pkts)-25} 包，全部 {len(br_pkts)} 包已完整导出至 Wireshark .pcap!)")
-            break
-        st = "ID" if p["is_id_pkt"] else ("HEC_PASS" if p["hec_ok"] else "RAW_AC")
-        if br_check_stats([p])["crc_pass"]:
-            st = "CRC_PASS"
-        print(
-            f"seq={p['seq']:04d} slot={p['slot']} RFCh{p['rf_ch']:02d} ({p['freq_mhz']}MHz) | "
-            f"t={p['ts_ns']/1e3:9.1f}us | {st:8s} | {p['pkt_type']:10s} | "
-            f"LAP=0x{p['lap']:06X} (err={p['ac_err']}) | RSSI={p['rssi_dbm']}dBm | {p['details']}"
-        )
+    if show_detail:
+        max_show = len(br_pkts) if log_level == "all" else 25
+        for idx, p in enumerate(br_pkts):
+            if idx >= max_show:
+                print(f"  ... (已省略其余 {len(br_pkts)-max_show} 包，全部 {len(br_pkts)} 包已完整导出至 Wireshark .pcap!)")
+                break
+            st = "ID" if p["is_id_pkt"] else ("HEC_PASS" if p["hec_ok"] else "RAW_AC")
+            if br_check_stats([p])["crc_pass"]:
+                st = "CRC_PASS"
+            print(
+                f"seq={p['seq']:04d} slot={p['slot']} RFCh{p['rf_ch']:02d} ({p['freq_mhz']}MHz) | "
+                f"t={p['ts_ns']/1e3:9.1f}us | {st:8s} | {p['pkt_type']:10s} | "
+                f"LAP=0x{p['lap']:06X} (err={p['ac_err']}) | RSSI={p['rssi_dbm']}dBm | {p['details']}"
+            )
 
     if args.diagnostics:
         from bt_l2cap_validator import write_diagnostics

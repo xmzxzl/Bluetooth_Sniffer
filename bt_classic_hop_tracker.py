@@ -1113,7 +1113,9 @@ class ClassicHopTrackSession:
         pair_only: bool = False,
         page_dwell_ms: int = 5,
         page_hold_ms: int = 25,
+        verbose: bool = True,
     ):
+        self.verbose = bool(verbose)
         self.auto_discover = target_lap is None and pair_addrs is None
         self.pair_addrs = (pair_addrs[0] & 0xFFFFFFFFFFFF, pair_addrs[1] & 0xFFFFFFFFFFFF) if pair_addrs else None
         self.pair_only = bool(pair_only) if pair_addrs is not None else False
@@ -1329,10 +1331,11 @@ class ClassicHopTrackSession:
             self.post_miss_obs.clear()
             self._silent_refine_fails = 0
             self.lock_wall_t = now_wall
-            print(
-                f"[HOP-AFH-FAST] Silent in-place AFH lock (0 ms blackout!): "
-                f"LAP=0x{self.target_lap:06X} -> AFH({ucnt}ch) Match={rhits}/{rtot} ({100.0*rate:.1f}%)"
-            )
+            if self.verbose:
+                print(
+                    f"[HOP-AFH-FAST] Silent in-place AFH lock (0 ms blackout!): "
+                    f"LAP=0x{self.target_lap:06X} -> AFH({ucnt}ch) Match={rhits}/{rtot} ({100.0*rate:.1f}%)"
+                )
             return f"HOP AFH 1 {afh_map_to_hex(amap)}"
         self._silent_refine_fails += 1
         return None
@@ -1390,11 +1393,12 @@ class ClassicHopTrackSession:
             self.hit_window.clear()
             self.post_miss_obs.clear()
             self._silent_refine_fails = 0
-            print(
-                f"[HOP-AFH-POLISH] Silent AFH map polished (0 ms blackout!): "
-                f"LAP=0x{self.target_lap:06X} -> AFH({ucnt}ch) Match={rhits}/{rtot} "
-                f"({100.0*rate:.1f}%, was {cur_hits}/{rtot})"
-            )
+            if self.verbose:
+                print(
+                    f"[HOP-AFH-POLISH] Silent AFH map polished (0 ms blackout!): "
+                    f"LAP=0x{self.target_lap:06X} -> AFH({ucnt}ch) Match={rhits}/{rtot} "
+                    f"({100.0*rate:.1f}%, was {cur_hits}/{rtot})"
+                )
             return f"HOP AFH 1 {afh_map_to_hex(amap)}"
         return None
 
@@ -1475,7 +1479,7 @@ class ClassicHopTrackSession:
         gen: int,
         enqueue: bool,
     ) -> Optional[str]:
-        clk_lock = auto_recover_uap_and_clk(frames_snap, uap_map_snap)
+        clk_lock = auto_recover_uap_and_clk(frames_snap, uap_map_snap, verbose=self.verbose)
         if target_lap not in clk_lock:
             return None
         uap, c0, t0 = clk_lock[target_lap]
@@ -1745,7 +1749,8 @@ class ClassicHopTrackSession:
                 self._pair_non_lt7_cnt[lp] = 0
                 self._pair_lt7_cnt[lp] = 0
 
-        print(f"[{method}-LOCK] BASIC-79 LAP=0x{m_lap:06X} CLK27_1=0x{clk27_1:07X}")
+        if self.verbose:
+            print(f"[{method}-LOCK] BASIC-79 LAP=0x{m_lap:06X} CLK27_1=0x{clk27_1:07X}")
         return (
             f"HOP TRACK {m_lap:06X} {m_uap:02X} {clk27_1:07X} "
             f"{ts_ns} 0 {afh_map_to_hex(FULL_AFH_MAP)} {self._effective_focus_flag()}"
@@ -1769,7 +1774,7 @@ class ClassicHopTrackSession:
                 if span_ns >= 1_200_000_000 or (
                     span_ns >= 800_000_000 and self.band_dwells_lo >= 1 and self.band_dwells_hi >= 1
                 ):
-                    clk_map = auto_recover_uap_and_clk(self.discover_frames, self.uap_by_lap)
+                    clk_map = auto_recover_uap_and_clk(self.discover_frames, self.uap_by_lap, verbose=self.verbose)
                     counts = Counter(x["lap"] & 0xFFFFFF for x in self.discover_frames)
                     best_lap = None
                     if clk_map:
@@ -1836,7 +1841,8 @@ class ClassicHopTrackSession:
                             self._pair_lt7_cnt[lp] = 0
                         page_cmd = self.build_page_watch_cmd(ts_id)
                         if page_cmd:
-                            print("[PAGE-WATCH] Paging ID burst detected during silence -> instant HOP PAGE!")
+                            if self.verbose:
+                                print("[PAGE-WATCH] Paging ID burst detected during silence -> instant HOP PAGE!")
                             cmds.append(page_cmd)
             return cmds
 
