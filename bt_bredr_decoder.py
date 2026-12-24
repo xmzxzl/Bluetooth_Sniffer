@@ -2265,6 +2265,18 @@ def write_ellisys_bredr_bttrp(
             # Keep both real directions; don't manufacture a standalone
             # network from an ID/FHS-only address or a TWS-only LT=7 stream.
             boot_entries = [e for e in boot_entries if lt_counts[e[0]]]
+            if slave_addr is not None and (slave_addr[0] & 0xFFFF) != 0:
+                sl_lap_chk = slave_addr[2] & 0xFFFFFF
+                non_slave = [e for e in boot_entries if (e[0] & 0xFFFFFF) != sl_lap_chk]
+                if non_slave:
+                    sl_cnt = sum(lt_counts[sl_lap_chk].values())
+                    dom_cnt = max(sum(lt_counts[e[0]].values()) for e in non_slave)
+                    # When the peripheral only took transient master slots (e.g.
+                    # paging before Role-Switch) or already has a real FHS, keep
+                    # single-connection Role-Switch bootstrap on the dominant central
+                    # instead of inventing a dummy 00:00:7D:21:38:CD peripheral.
+                    if (sl_lap_chk in has_real_fhs) or (sl_cnt * 5 <= dom_cnt):
+                        boot_entries = non_slave
         elif slave_addr is not None:
             sl_lap_chk = slave_addr[2] & 0xFFFFFF
             non_slave = [e for e in boot_entries if (e[0] & 0xFFFFFF) != sl_lap_chk]

@@ -238,6 +238,22 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual(lines, export(pkts, pair_addrs=(B, A))[1])
         self.assertEqual(sum("rfchannel=37 clock=66 " in line for line in lines), 2)
 
+    def test_pair_role_switch_preserved_with_transient_peripheral_master(self):
+        # Dominant central A (20 POLLs) plus brief pre-Role-Switch master burst on B (2 POLLs).
+        # Full Hybrid export must keep Role-Switch bootstrap (no dummy 00:00:7D:21:38:CD).
+        data = (
+            b"".join(poll(A, i * 2 * SLOT, 4 + i * 2) for i in range(20))
+            + poll(B, 50 * SLOT, 100)
+            + poll(B, 52 * SLOT, 102)
+        )
+        pkts = decode(data, clk27_by_lap={A[2]: (A[1], 4, 0), B[2]: (B[1], 100, 50 * SLOT)})
+        _, lines = export(pkts, pair_addrs=(A, B))
+        self.assertEqual(lines, export(pkts, pair_addrs=(B, A))[1])
+        self.assertEqual(sum("rfchannel=37 clock=66 " in line for line in lines), 1)
+        self.assertFalse(any("CD 38 21" in line for line in lines))
+        self.assertIn(d.ellisys_declare_bdaddr(*A), lines)
+        self.assertIn(d.ellisys_declare_bdaddr(*B), lines)
+
 
 if __name__ == "__main__":
     unittest.main()
