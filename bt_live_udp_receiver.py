@@ -277,8 +277,9 @@ class LiveStreamFramer:
             if self.hop_session.lock is not None:
                 lk = self.hop_session.lock
                 uap = lk["uap"]
-                t0_eff = self.hop_session.effective_ts_anchor_ns(fr["ts_ns"])
-                clk_lock = {lap: (lk["uap"], lk["clk27_1"] & 0x3F, t0_eff)}
+                if self.hop_session.state == "TRACKING":
+                    t0_eff = self.hop_session.effective_ts_anchor_ns(fr["ts_ns"])
+                    clk_lock = {lap: (lk["uap"], lk["clk27_1"] & 0x3F, t0_eff)}
         if uap is None:
             return
 
@@ -288,16 +289,27 @@ class LiveStreamFramer:
             sd = int(round((fr["ts_ns"] - t0) / 625000.0))
             seed_cands = [(c0 + sd + ds) & 0x3F for ds in (0, 1, -1)]
         else:
-            seed_cands = range(64)
+            seed_cands = ()
 
         maybe_dm1 = False
+        locked_hec_non_dm1 = False
         for ck in seed_cands:
             h = h18_w ^ self._wtab18[ck]
-            # pkt_type_id == 0x3 (DM1) -> bits[6:3] LSB-first = (1, 1, 0, 0)
-            if h[3] == 1 and h[4] == 1 and h[5] == 0 and h[6] == 0:
-                if reverse_uap_from_hec(h[:10], h[10:18]) == uap:
+            if reverse_uap_from_hec(h[:10], h[10:18]) == uap:
+                # pkt_type_id == 0x3 (DM1) -> bits[6:3] LSB-first = (1, 1, 0, 0)
+                if h[3] == 1 and h[4] == 1 and h[5] == 0 and h[6] == 0:
                     maybe_dm1 = True
                     break
+                locked_hec_non_dm1 = True
+        if not maybe_dm1 and not locked_hec_non_dm1:
+            # PAGE_WATCH or stale lock (>=2-slot reconnect shift): scan all 64 seeds for DM1
+            clk_lock = None
+            for ck in range(64):
+                h = h18_w ^ self._wtab18[ck]
+                if h[3] == 1 and h[4] == 1 and h[5] == 0 and h[6] == 0:
+                    if reverse_uap_from_hec(h[:10], h[10:18]) == uap:
+                        maybe_dm1 = True
+                        break
         if not maybe_dm1:
             return
 

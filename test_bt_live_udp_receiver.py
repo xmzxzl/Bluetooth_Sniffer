@@ -222,6 +222,39 @@ class CaptureTests(unittest.TestCase):
             self.assertIn("Board (127.0.0.1:5000): ACK SNF10", detail_log)
             self.assertIn("hot-switch guard", detail_log)
 
+    def test_live_handshake_detects_dm1_during_page_watch_with_stale_lock(self):
+        # Even if hop_session is in PAGE_WATCH holding a stale lock shifted by -4 slots,
+        # _check_live_lmp_handshake must fall back to full 64-seed DM1 scan and catch LMP_au_rand.
+        d = rx.bt_bredr_decoder
+        uap = 0x56
+        lap = A
+        true_clk = 20
+        lmp = bytes([(11 << 1) | 0]) + bytes(range(16))  # LMP_au_rand
+        pay_hdr = bytes([0x03 | (1 << 2) | (len(lmp) << 3)]) + lmp
+        crc = d.bits_to_bytes_lsb(d.bt_crc16(d.bytes_to_bits_lsb(pay_hdr), uap))
+        hdr3 = d.build_br_hdr3(1, 3, 1, 1, 0, uap)
+        bits = d.bytes_to_bits_lsb(hdr3)[:18]
+        pbits = d.bytes_to_bits_lsb(pay_hdr + crc)
+        import numpy as np
+        w = d.bt_whiten(np.concatenate((bits, pbits)), true_clk)
+        air_bytes = d.bits_to_bytes_lsb(np.concatenate((
+            [1, 0, 1, 0], d.fec13_encode(w[:18]), d.fec23_encode(w[18:]), [0] * 6,
+        )).astype(np.int32))
+        stale_sess = Mock(
+            target_lap=lap, known_uap=uap, state="PAGE_WATCH",
+            lock={"uap": uap, "clk27_1": true_clk - 4, "ts_anchor_ns": 1_000_000_000},
+        )
+        stale_sess.effective_ts_anchor_ns.return_value = 1_000_000_000
+        framer = rx.LiveStreamFramer({lap: uap}, hop_session=stale_sess, show_detail=False)
+        fr = dict(
+            ver_flags=0x5200, phy=2, rf_ch=20, ts_ns=1_000_000_000,
+            rssi_raw=12000, noise_raw=80, cfo_raw=0, lap=lap, seq=1, pay_bytes=air_bytes,
+        )
+        out = io.StringIO()
+        with redirect_stdout(out):
+            framer._check_live_lmp_handshake(fr)
+        self.assertIn("LMP_au_rand CAUGHT!", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
