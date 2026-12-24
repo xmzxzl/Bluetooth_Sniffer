@@ -176,6 +176,7 @@ module tdm_cordic_gfsk_demod #(
     (* ram_style = "distributed" *) reg        [16:0] noise_mem      [0:MEM_DEPTH-1];
     (* ram_style = "distributed" *) reg        [16:0] last_env_mem_l [0:MEM_DEPTH-1];
     (* ram_style = "distributed" *) reg        [16:0] last_env_mem_r [0:MEM_DEPTH-1];
+    (* ram_style = "distributed" *) reg        [1:0]  burst_cnt_mem  [0:MEM_DEPTH-1];
 
     integer idx;
     initial begin
@@ -186,6 +187,7 @@ module tdm_cordic_gfsk_demod #(
             noise_mem[idx]      = 17'd200;
             last_env_mem_l[idx] = 17'd0;
             last_env_mem_r[idx] = 17'd0;
+            burst_cnt_mem[idx]  = 2'd0;
         end
     end
 
@@ -198,10 +200,10 @@ module tdm_cordic_gfsk_demod #(
     // Natural 16-bit wrap-around subtraction handles +/-pi discontinuity!
     wire signed [15:0] dphi_raw  = st12_phi - prev_phi;
 
-    // Clamp raw dphi to +/-11000 (~+/-335 kHz = 250kHz dev + 85kHz max CFO)
-    // to reject single-sample burst rising-edge phase glitches
-    wire signed [15:0] dphi_lim_s12 = (dphi_raw > 16'sd11000)  ?  16'sd11000 :
-                                      (dphi_raw < -16'sd11000) ? -16'sd11000 : dphi_raw;
+    // Clamp raw dphi to +/-9800 (~+/-299 kHz @ 2 MSPS, +/-598 kHz @ 4 MSPS)
+    // to reject single-sample burst rising-edge / noise phase glitches
+    wire signed [15:0] dphi_lim_s12 = (dphi_raw > 16'sd9800)  ?  16'sd9800 :
+                                      (dphi_raw < -16'sd9800) ? -16'sd9800 : dphi_raw;
 
     always @(posedge clk) begin
         if (st12_vld) begin
@@ -242,12 +244,16 @@ module tdm_cordic_gfsk_demod #(
     wire signed [15:0] cur_fmax  = fmax_mem[st13_ch];
     wire signed [15:0] cur_fmin  = fmin_mem[st13_ch];
     wire        [16:0] cur_noise = noise_mem[st13_ch];
+    wire        [1:0]  cur_bcnt  = burst_cnt_mem[st13_ch];
 
     wire [16:0] snr_thr_w = (cfg_snr_shift == 2'd0) ? 17'd0 :
                             (cfg_snr_shift == 2'd1) ? (cur_noise[16]      ? 17'h1FFFF : {cur_noise[15:0], 1'b0}) :
                             (cfg_snr_shift == 2'd2) ? ((|cur_noise[16:15]) ? 17'h1FFFF : {cur_noise[14:0], 2'b00}) :
                                                       ((|cur_noise[16:14]) ? 17'h1FFFF : {cur_noise[13:0], 3'b000});
     wire        burst_active_w = (st13_env >= cfg_env_thresh) && (st13_env >= snr_thr_w);
+    wire [1:0]  next_bcnt_w    = burst_active_w ? ((cur_bcnt == 2'd3) ? 2'd3 : (cur_bcnt + 2'd1)) : 2'd0;
+    // Skip first 2 samples (1.0 us @ 2 MSPS) of burst onset so idle->signal phase jump never poisons fmax/fmin
+    wire        cfo_upd_ok_w   = burst_active_w && (cur_bcnt >= 2'd2);
 
     // Midpoint CFO estimate clamped to +/-4096 (+/-125 kHz)
     // NOTE: Wrap concatenations with $signed() since Verilog {} is unsigned!
@@ -255,13 +261,13 @@ module tdm_cordic_gfsk_demod #(
     wire signed [15:0] cfo_clamped = (cfo_mid > 17'sd4096)  ?  16'sd4096 :
                                      (cfo_mid < -17'sd4096) ? -16'sd4096 : cfo_mid[15:0];
 
-    // Fast outer attack (>>> 1, converges within 4 us BR / 8 us BLE preamble), slow decay (>>> 5)
+    // Controlled outer attack (>>> 2 = 25%, halves single-sample glitch kick), slow decay (>>> 5)
     wire               max_is_up  = (st13_dphi_lim > cur_fmax);
-    wire signed [15:0] step_max   = max_is_up ? ((st13_dphi_lim - cur_fmax) >>> 1) :
+    wire signed [15:0] step_max   = max_is_up ? ((st13_dphi_lim - cur_fmax) >>> 2) :
                                                 ((cur_fmax - st13_dphi_lim) >>> 5);
 
     wire               min_is_dn  = (st13_dphi_lim < cur_fmin);
-    wire signed [15:0] step_min   = min_is_dn ? ((cur_fmin - st13_dphi_lim) >>> 1) :
+    wire signed [15:0] step_min   = min_is_dn ? ((cur_fmin - st13_dphi_lim) >>> 2) :
                                                 ((st13_dphi_lim - cur_fmin) >>> 5);
 
     wire        noise_gt   = (cur_noise > st13_env);
@@ -272,6 +278,8 @@ module tdm_cordic_gfsk_demod #(
     reg               st13b_vld;
     reg  [CH_W-1:0]   st13b_ch;
     reg               st13b_burst_active;
+    reg               st13b_cfo_upd_ok;
+    reg  [1:0]        st13b_next_bcnt;
     reg               st13b_snr_ok;
     reg signed [15:0] st13b_dphi_raw;
     reg signed [15:0] st13b_cfo;
@@ -292,6 +300,8 @@ module tdm_cordic_gfsk_demod #(
             st13b_vld          <= 1'b0;
             st13b_ch           <= {CH_W{1'b0}};
             st13b_burst_active <= 1'b0;
+            st13b_cfo_upd_ok   <= 1'b0;
+            st13b_next_bcnt    <= 2'd0;
             st13b_snr_ok       <= 1'b0;
             st13b_dphi_raw     <= 16'sd0;
             st13b_cfo          <= 16'sd0;
@@ -310,6 +320,8 @@ module tdm_cordic_gfsk_demod #(
             st13b_vld          <= st13_vld;
             st13b_ch           <= st13_ch;
             st13b_burst_active <= burst_active_w;
+            st13b_cfo_upd_ok   <= cfo_upd_ok_w;
+            st13b_next_bcnt    <= next_bcnt_w;
             st13b_snr_ok       <= burst_active_w;
             st13b_dphi_raw     <= st13_dphi_raw;
             st13b_cfo          <= cfo_clamped;
@@ -333,14 +345,14 @@ module tdm_cordic_gfsk_demod #(
     wire ch_frozen = cfg_cfo_freeze_en && in_ch_locked[st13b_ch];
 
     wire signed [15:0] next_fmax = ch_frozen ? st13b_cur_fmax :
-        (st13b_burst_active ?
-            (st13b_max_up ? (st13b_cur_fmax + st13b_step_max) : (st13b_cur_fmax - st13b_step_max)) :
-            16'sd5600);
+        (!st13b_burst_active ? 16'sd5600 :
+         (!st13b_cfo_upd_ok  ? st13b_cur_fmax :
+            (st13b_max_up ? (st13b_cur_fmax + st13b_step_max) : (st13b_cur_fmax - st13b_step_max))));
 
     wire signed [15:0] next_fmin = ch_frozen ? st13b_cur_fmin :
-        (st13b_burst_active ?
-            (st13b_min_dn ? (st13b_cur_fmin - st13b_step_min) : (st13b_cur_fmin + st13b_step_min)) :
-            -16'sd5600);
+        (!st13b_burst_active ? -16'sd5600 :
+         (!st13b_cfo_upd_ok  ? st13b_cur_fmin :
+            (st13b_min_dn ? (st13b_cur_fmin - st13b_step_min) : (st13b_cur_fmin + st13b_step_min))));
 
     wire [16:0] next_noise = (!ch_frozen && !st13b_burst_active) ?
         (st13b_noise_gt ? (st13b_cur_noise - st13b_step_noise) : (st13b_cur_noise + st13b_step_noise)) :
@@ -351,6 +363,7 @@ module tdm_cordic_gfsk_demod #(
             fmax_mem[st13b_ch]       <= next_fmax;
             fmin_mem[st13b_ch]       <= next_fmin;
             noise_mem[st13b_ch]      <= next_noise;
+            burst_cnt_mem[st13b_ch]  <= st13b_next_bcnt;
             last_env_mem_l[st13b_ch] <= st13b_env;
             last_env_mem_r[st13b_ch] <= st13b_env;
         end

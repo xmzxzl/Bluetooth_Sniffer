@@ -301,11 +301,17 @@ module tdm_bredr_sync_framer #(
     wire [3:0] exp_pre2 = cfg_sw2[0] ? 4'b0101 : 4'b1010;
     wire [3:0] exp_pre3 = cfg_sw3[0] ? 4'b0101 : 4'b1010;
 
+    // Allow >= 2 of 3 trailing preamble bits to match (tolerates 1-bit flip during PA ramp/PFB transient)
+    wire [2:0] pre_diff0 = s0_pre[3:1] ^ exp_pre0[3:1];
+    wire [2:0] pre_diff1 = s0_pre[3:1] ^ exp_pre1[3:1];
+    wire [2:0] pre_diff2 = s0_pre[3:1] ^ exp_pre2[3:1];
+    wire [2:0] pre_diff3 = s0_pre[3:1] ^ exp_pre3[3:1];
+
     wire [3:0] s0_pre_ok = {
-        (s0_pre[3:1] == exp_pre3[3:1]),
-        (s0_pre[3:1] == exp_pre2[3:1]),
-        (s0_pre[3:1] == exp_pre1[3:1]),
-        (s0_pre[3:1] == exp_pre0[3:1])
+        ((pre_diff3 & (pre_diff3 - 3'd1)) == 3'd0),
+        ((pre_diff2 & (pre_diff2 - 3'd1)) == 3'd0),
+        ((pre_diff1 & (pre_diff1 - 3'd1)) == 3'd0),
+        ((pre_diff0 & (pre_diff0 - 3'd1)) == 3'd0)
     };
 
     // Promiscuous All-MAC BCH(64,30) blind detector (Stage 0 combinational):
@@ -412,10 +418,12 @@ module tdm_bredr_sync_framer #(
     wire       ch_is_br = br_map[7];
     wire [6:0] ch_rf    = br_map[6:0];
 
-    wire m0 = cfg_slot_enable[0] && s1_pre_ok[0] && (err0 <= {4'd0, cfg_max_err});
-    wire m1 = cfg_slot_enable[1] && s1_pre_ok[1] && (err1 <= {4'd0, cfg_max_err});
-    wire m2 = cfg_slot_enable[2] && s1_pre_ok[2] && (err2 <= {4'd0, cfg_max_err});
-    wire m3 = cfg_slot_enable[3] && s1_pre_ok[3] && (err3 <= {4'd0, cfg_max_err});
+    // Known 64-bit Sync Words have P_FA <= 2.4e-15 for err <= 3 without preamble gating;
+    // for err >= 4, require >= 2/3 trailing preamble bits to match (tolerates 1-bit PA-ramp flip).
+    wire m0 = cfg_slot_enable[0] && ((err0 <= 7'd3) || s1_pre_ok[0]) && (err0 <= {4'd0, cfg_max_err});
+    wire m1 = cfg_slot_enable[1] && ((err1 <= 7'd3) || s1_pre_ok[1]) && (err1 <= {4'd0, cfg_max_err});
+    wire m2 = cfg_slot_enable[2] && ((err2 <= 7'd3) || s1_pre_ok[2]) && (err2 <= {4'd0, cfg_max_err});
+    wire m3 = cfg_slot_enable[3] && ((err3 <= 7'd3) || s1_pre_ok[3]) && (err3 <= {4'd0, cfg_max_err});
 
     // Promiscuous BCH(64,30) match: 0 or 1 parity error + exact Preamble & Barker
     // False alarm rate ~ 4e-12 (virtually zero on quiet channels!), captures ALL unknown MACs!
