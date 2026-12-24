@@ -57,6 +57,16 @@ def export(packets, **kwargs):
 
 
 class DecoderTests(unittest.TestCase):
+    def test_ellisys_declare_uses_import_byte_order(self):
+        self.assertEqual(
+            d.ellisys_declare_bdaddr(0xE00A, 0xF6, 0x848C7E),
+            "Declare bdaddr='0A:E0:F6:7E:8C:84'",
+        )
+        self.assertEqual(
+            d.ellisys_declare_bdaddr(0x648F, 0xDB, 0xADE9FC),
+            "Declare bdaddr='8F:64:DB:FC:E9:AD'",
+        )
+
     def test_fhs_parity_before_learning_even_after_crc_repair(self):
         for flip in (False, True):
             for bad in (False, True):
@@ -142,9 +152,11 @@ class DecoderTests(unittest.TestCase):
         pkts = decode(poll(A, 0, 4) + poll(A, 8*SLOT, 12),
                       clk27_by_lap={A[2]: (A[1], 4, 0)})
         _, plain = export(pkts, pair_addrs=(A, B), raw_ota=True)
-        self.assertFalse(any("98:76:54:32:1A:BC" in line for line in plain))
+        self.assertIn(d.ellisys_declare_bdaddr(*B), plain)
+        self.assertFalse(any(line.startswith("Item ") and "98:76:54:32:1A:BC" in line for line in plain))
         _, lines = export(pkts, pair_addrs=(A, B), raw_ota=True, ota_mac_complete=True)
-        self.assertIn("Declare bdaddr='12:34:56:78:9A:BC'", lines)
+        self.assertIn(d.ellisys_declare_bdaddr(*A), lines)
+        self.assertIn(d.ellisys_declare_bdaddr(*B), lines)
         found = False
         for line in lines:
             raw = line.partition('rawdata="')[2].partition('"')[0]
@@ -205,19 +217,19 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual(pkts[0]["hdr18"] & 7, 7)
         _, lines = export(pkts, pair_addrs=(A, B))
         self.assertEqual(lines, export(pkts, pair_addrs=(B, A))[1])
-        self.assertIn("Declare bdaddr='98:76:54:32:1A:BC'", lines)
+        self.assertIn(d.ellisys_declare_bdaddr(*B), lines)
         self.assertFalse(any("clock=66 " in line for line in export(pkts[:1], pair_addrs=(A, B))[1]))
 
     def test_ambiguous_tws_alias_does_not_invent_second_central(self):
         pkts = decode(poll(A, 0, 7, lt=7) + poll(B, SLOT, 6),
                       clk27_by_lap={B[2]: (B[1], 6, SLOT)})
         self.assertTrue(pkts[0]["header_ambiguous"])
-        self.assertIn("Declare bdaddr='98:76:54:32:1A:BC'", export(pkts, pair_addrs=(A, B))[1])
+        self.assertIn(d.ellisys_declare_bdaddr(*B), export(pkts, pair_addrs=(A, B))[1])
 
     def test_lt7_does_not_hide_less_frequent_connection(self):
         data = b"".join(poll(B, i*SLOT, i, lt=7) for i in range(12)) + poll(B, 12*SLOT, 12)
         pkts = decode(data, clk27_by_lap={B[2]: (B[1], 0, 0)})
-        self.assertIn("Declare bdaddr='98:76:54:32:1A:BC'", export(pkts, pair_addrs=(A, B))[1])
+        self.assertIn(d.ellisys_declare_bdaddr(*B), export(pkts, pair_addrs=(A, B))[1])
 
     def test_two_active_directions(self):
         pkts = decode(poll(A, 0, 4) + poll(B, 8*SLOT, 6),

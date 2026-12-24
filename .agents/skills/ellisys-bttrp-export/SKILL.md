@@ -30,8 +30,8 @@ real AD9361 OTA A2DP captures:
 FileFormat:Bluetooth version=1.0
 
 ItemFormat:BrEdr version=1.0
-Declare bdaddr='00:00:0C:37:5F:CA'
-Declare bdaddr='00:00:7D:21:38:CD'
+Declare bdaddr='00:00:0C:CA:5F:37'
+Declare bdaddr='00:00:7D:CD:38:21'
 Item time=0 accesscode="CD 38 21" rawencoding=fec_decoded rssi=-45 rfchannel=18 clock=0
 Item time=625000 accesscode="CD 38 21" rawencoding=fec_decoded rssi=-45 rfchannel=37 clock=66 rawdata="90 8C 02 ..."
 Item time=4375000 accesscode="CA 5F 37" rawencoding=fec_decoded rssi=-32 rfchannel=12 rate=edr clock=1088 rawdata="D9 24 02 ..."
@@ -39,9 +39,10 @@ Item time=4375000 accesscode="CA 5F 37" rawencoding=fec_decoded rssi=-32 rfchann
 
 ### Required Rules
 - **Line endings**: Use CRLF (`newline="\r\n"`), ASCII encoding.
-- **`Declare bdaddr` (CRITICAL: single active slot per file)**:
-  - Ellisys only retains **one** `Declare bdaddr` per `.bttrp` file — **the LAST `Declare bdaddr` in the file overwrites all earlier ones** (even when interleaved mid-stream!).
-  - For multi-device captures, ALL bootstraps **must share ONE single `Declare bdaddr` at Line 4** (`slave_uap = 0x7D` fixed, default `00:00:7D:21:38:CD`), never emit 2+ `Declare bdaddr` lines or per-device synthetic slave LAPs.
+- **`Declare bdaddr`**:
+  - Ellisys Bluetooth Analyzer 5.0.9657 imports `Declare bdaddr` with NAP and LAP bytes little-endian and UAP unchanged. Write display address `E0:0A:F6:84:8C:7E` as `0A:E0:F6:7E:8C:84`. Display-order declarations leave the piconet unbound and make HEC use the placeholder UAP.
+  - Declare every known full address. This analyzer keeps multiple `Declare bdaddr` lines, and each device UAP is required for that access code's HEC.
+  - Older notes that Ellisys retains only the last `Declare bdaddr` do not match 5.0.9657. Keep the primary piconet address last, and still emit the other known addresses.
 - **`time=<ns>`**: Strictly monotonically increasing integer nanoseconds (normalized so the first `Item` starts at `time=0`, bumping ties by `+1000 ns`).
 - **`accesscode="<B0> <B1> <B2>"`**: **3-byte Little-Endian LAP** (e.g., `LAP = 0x375FCA` → `"CA 5F 37"`).
 - **`rawencoding=fec_decoded`**: Mandatory when providing FEC-decoded header/payload bytes.
@@ -74,7 +75,7 @@ For each tracked non-GIAC/LIAC active `(LAP, LT_ADDR)` lacking a real 18-byte CR
    - When exact 28-bit `CLK[27:0]` is known and large enough, keep `base_clk_offset = 0` so decryption (`E0`/`AES-CCM`) uses the true clock.
    - Otherwise shift that LAP's clocks up by a **multiple of `128`** (`clk_poll >= 1024`) so `CLK[6:1]` and Master/Slave slot parity (`clk % 4`) are preserved.
 3. Let `first_clk = (p0.clock_28 + base_clk_offset_by_lap[lap]) & 0x0FFFFFFF`, `clk_poll = first_clk - dt_ticks` (`dt_ticks = 4*k + (p0_clk_raw & 2)`), `clk27_2_fhs = (clk_poll - 4) >> 2`.
-4. Emit **ONE single** peripheral declaration at Line 4 (`Declare bdaddr='00:00:7D:21:38:CD'`, or `--slave-addr` if supplied) and the 5 atomic frames:
+4. Declare each known address with `ellisys_declare_bdaddr` (`00:00:7D:CD:38:21`, or the supplied full `--slave-addr`) and emit the 5 atomic frames:
    - `t_poll - 1,875,000 ns`: Page Response `ID` (`accesscode="CD 38 21"`, `clock=0`, `rfchannel=18`)
    - `t_poll - 1,250,000 ns`: Master `FHS` (`accesscode="CD 38 21"`, `clock=66`, `rfchannel=37`, 23-byte `rawdata` from `build_fhs_rawdata(..., master_nap=...)`)
    - `t_poll - 625,000 ns`: Slave `FHS` ACK `ID` (`accesscode="CD 38 21"`, `clock=0`, `rfchannel=22`)
@@ -150,14 +151,14 @@ Item time=0 aa=0x8E89BED6 rssi=-48 rfchannel=0 phy=1Mbps rawdata="00 25 ..."
 When `Central -> Peripheral` sends `LMP_au_rand` challenging the Peripheral, Ellisys must know the Peripheral's **complete 48-bit BD_ADDR (including 16-bit NAP)** to compute the E1 authentication key. If only Central NAP is present (`Peripheral: xx:xx:...`), `Security -> Key` stays greyed out (`Not applicable`).
 
 ### Disproven Approaches (Do NOT Repeat)
-1. Adding a standalone `Declare bdaddr` line (last `Declare bdaddr` overwrites previous ones; never carries peer NAP).
+1. Adding a display-order `Declare bdaddr` line. Ellisys 5.0.9657 reads NAP and LAP little-endian, so a display-order declaration does not bind the peer address.
 2. Injecting a GIAC Inquiry Response `FHS` (separate Inquiry listener, does not bind to the ACL connection's Peripheral).
 3. Emitting a second standalone `Paging` + `FHS` + `LMP_detach` before the main connection (either creates a disconnected device or gets ignored).
 4. Sending `LMP_slot_offset` alone without completing the Role Switch.
 
 ### Verified Fix: 15-Frame Single-Connection Role-Switch Bootstrap
 Modeled byte-for-byte on official `A2dpMusicStreaming.bttrp` (`L8570..L8636`), implemented in `write_ellisys_bredr_bttrp()` when `--master-addr <48b>` and `--slave-addr <48b>` are provided:
-1. **Line 4 `Declare bdaddr`**: Full 48-bit **Master** BD_ADDR.
+1. **`Declare bdaddr`**: Full 48-bit addresses in Ellisys import byte order, primary piconet address last.
 2. **Slave-as-Old-Master Paging**: `ID` -> `FHS` (carrying full 48-bit **Slave** BD_ADDR including NAP) -> `ID` ACK -> `POLL` -> `NULL`.
 3. **Pre-Switch LMP Signaling**:
    - `LMP_slot_offset` (`op=52, tid=1 -> 0x69`, 6B LE Master BD_ADDR) **must precede** `LMP_switch_req`.

@@ -2039,6 +2039,25 @@ def build_fhs_rawdata(
     return hdr3 + pay18 + crc2
 
 
+def ellisys_declare_bdaddr(nap: int, uap: int, lap: int) -> str:
+    """Format one Ellisys `Declare bdaddr` line for Bluetooth Analyzer import.
+
+    Ellisys Bluetooth Analyzer 5.0.9657 reads the NAP and LAP bytes of this
+    declaration in little-endian order and leaves UAP in place. Writing the
+    usual display order makes the importer bind the wrong address, fall back
+    to an unknown UAP, and report HEC against that placeholder.
+    Display `E0:0A:F6:84:8C:7E` is therefore written `0A:E0:F6:7E:8C:84`.
+    """
+    nap &= 0xFFFF
+    uap &= 0xFF
+    lap &= 0xFFFFFF
+    return (
+        "Declare bdaddr='"
+        f"{nap & 0xFF:02X}:{(nap >> 8) & 0xFF:02X}:{uap:02X}:"
+        f"{lap & 0xFF:02X}:{(lap >> 8) & 0xFF:02X}:{(lap >> 16) & 0xFF:02X}'"
+    )
+
+
 def write_ellisys_bredr_bttrp(
     br_pkts: List[dict],
     out_path: Path,
@@ -2054,6 +2073,7 @@ def write_ellisys_bredr_bttrp(
     ota_mac_complete: bool = False,
     raw_ota: bool = False,
     pair_addrs: Optional[Tuple[Tuple[int, int, int], Tuple[int, int, int]]] = None,
+    strict_raw: bool = False,
 ) -> int:
     """
     Export decoded Classic Bluetooth BR/EDR over-the-air packets to official
@@ -2062,8 +2082,8 @@ def write_ellisys_bredr_bttrp(
 
     When `bootstrap_piconet=True`, for every mid-stream active Master LAP without
     a real captured 18-byte CRC-verified FHS packet, emits an atomic 5-frame
-    PageResp->FHS->FHS_ACK->POLL->NULL Piconet Bootstrap sequence (sharing a single
-    `Declare bdaddr` at Line 4 so all bootstraps verify Slave UAP, and anchored in
+    PageResp->FHS->FHS_ACK->POLL->NULL Piconet Bootstrap sequence (declaring each
+    known address so Ellisys can verify the matching UAP, and anchored in
     a clean preamble or verified >=2.6 ms quiet gap before late devices) so Ellisys
     creates every Piconet and unlocks `Channels -> BR/EDR`.
 
@@ -2074,17 +2094,25 @@ def write_ellisys_bredr_bttrp(
       - `slave_addr`: optional `(nap, uap, lap)` for exact 48-bit Peripheral BD_ADDR.
       - `pair_addrs`: two unordered `(nap, uap, lap)` addresses; derive roles from traffic.
       - `raw_ota`: only captured, representable packets; no inference, bootstrap or deduplication.
-        `ota_mac_complete` is still honored: a Declare line alone cannot attach the
-        peripheral NAP, so Ellisys reports `Key: Not applicable`.
+        `ota_mac_complete` is still honored for the role-switch frames Ellisys
+        uses after the declared addresses are bound.
+      - `strict_raw`: no synthetic events, no address completion, no deduplication.
+        Preserve available decoded payload and CRC bytes even when unverified.
+        This is a decoded view, not a substitute for the original PFBR data.
       - Automatically preserves exact 28-bit `CLK[27:0]` (`base_clk_offset=0`)
         whenever `p0["clk27_exact"]` is True.
 
     Import in Ellisys Bluetooth Analyzer:
       File -> Import -> Bluetooth packets -> Select `<out_path>`
+    `Declare bdaddr` uses the importer byte order from `ellisys_declare_bdaddr`.
+    Every supplied full address is declared so Ellisys can recover each UAP.
     """
     from bisect import bisect_left, bisect_right
     from collections import Counter, defaultdict
 
+    if strict_raw:
+        raw_ota = include_id_pkts = True
+        ota_mac_complete = False
     if raw_ota:
         bootstrap_piconet = infer_missing_lmp_enc_reqs = False
         gate_encrypted_by_handshake = False
@@ -2096,6 +2124,11 @@ def write_ellisys_bredr_bttrp(
     ]
     filtered.sort(key=lambda p: p["ts_ns"])
     if not filtered:
+        if strict_raw:
+            # Don't leave a stale diagnostic export from an earlier run.
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text("FileFormat:Bluetooth version=1.0\n\nItemFormat:BrEdr version=1.0\n",
+                                encoding="ascii")
         return 0
 
     def _dup_rank(p: dict) -> Tuple[int, int, int, int]:
@@ -2246,7 +2279,7 @@ def write_ellisys_bredr_bttrp(
                     boot_entries = [e for e in boot_entries if not ((e[0] & 0xFFFFFF) == sl_lap_chk and e[1] == 7)]
         boot_entries.sort(key=lambda x: first_pkt_by_lap[x[0]]["ts_ns"])
 
-    # ONE shared peripheral address (Ellisys keeps only the last Declare bdaddr!)
+    # Placeholder peripheral used only when the capture has no supplied slave address.
     if slave_addr is not None:
         slave_nap, slave_uap, slave_lap = slave_addr
     else:
@@ -2895,7 +2928,7 @@ def write_ellisys_bredr_bttrp(
 
         # Tag EDR rate when EDR mode decoded or undecoded multi-slot EDR ACL/eSCO packet
         is_edr = (p["rate_code"] >= 1) or (
-            p["pkt_type_id"] in (0x6, 0x7, 0x8, 0xA, 0xB, 0xC, 0xD, 0xE, 0xF)
+            not strict_raw and p["pkt_type_id"] in (0x6, 0x7, 0x8, 0xA, 0xB, 0xC, 0xD, 0xE, 0xF)
             and not p["crc_ok"]
             and not p.get("encrypted_payload_valid", False)
         )
@@ -2916,7 +2949,7 @@ def write_ellisys_bredr_bttrp(
             if p["pkt_type_id"] in (0x0, 0x1):
                 raw_all = hdr3
             elif p["payload_bytes"] and (
-                p["crc_ok"] or (allow_enc_pay and p.get("encrypted_payload_valid", False))
+                strict_raw or p["crc_ok"] or (allow_enc_pay and p.get("encrypted_payload_valid", False))
             ):
                 raw_all = hdr3 + p["payload_bytes"] + p["crc16_bytes"]
             else:
@@ -2935,24 +2968,25 @@ def write_ellisys_bredr_bttrp(
     with open(out_path, "w", encoding="ascii", newline="\r\n") as f:
         f.write("FileFormat:Bluetooth version=1.0\n\n")
         f.write("ItemFormat:BrEdr version=1.0\n")
+        # Keep the previously chosen primary address last. Ellisys 5.0.9657 keeps
+        # every Declare line, and each known device needs its own UAP for HEC.
+        primary = None
         if rs_emitted_any and rs_lap in declared:
-            b_uap0 = declared[rs_lap]
-            m_nap0 = (master_nap_by_lap or {}).get(rs_lap, 0)
-            f.write(
-                f"Declare bdaddr='{(m_nap0>>8)&0xFF:02X}:{m_nap0&0xFF:02X}:{b_uap0:02X}:{(rs_lap>>16)&0xFF:02X}:{(rs_lap>>8)&0xFF:02X}:{rs_lap&0xFF:02X}'\n"
+            primary = (
+                (master_nap_by_lap or {}).get(rs_lap, 0),
+                declared[rs_lap],
+                rs_lap,
             )
         elif boot_plan:
             if use_role_switch:
                 b_lap0 = boot_plan[0][0]
-                b_uap0 = declared[b_lap0]
-                m_nap0 = (master_nap_by_lap or {}).get(b_lap0, 0)
-                f.write(
-                    f"Declare bdaddr='{(m_nap0>>8)&0xFF:02X}:{m_nap0&0xFF:02X}:{b_uap0:02X}:{(b_lap0>>16)&0xFF:02X}:{(b_lap0>>8)&0xFF:02X}:{b_lap0&0xFF:02X}'\n"
+                primary = (
+                    (master_nap_by_lap or {}).get(b_lap0, 0),
+                    declared[b_lap0],
+                    b_lap0,
                 )
             else:
-                f.write(
-                    f"Declare bdaddr='{(slave_nap>>8)&0xFF:02X}:{slave_nap&0xFF:02X}:{slave_uap:02X}:{(slave_lap>>16)&0xFF:02X}:{(slave_lap>>8)&0xFF:02X}:{slave_lap&0xFF:02X}'\n"
-                )
+                primary = (slave_nap, slave_uap, slave_lap)
         elif declared:
             if (not bootstrap_piconet) and real_fhs_paged_laps:
                 paged_lap = real_fhs_paged_laps[0]
@@ -2964,22 +2998,42 @@ def write_ellisys_bredr_bttrp(
                     paged_lap,
                     slave_nap if (slave_addr is not None and (slave_addr[2] & 0xFFFFFF) == paged_lap) else 0,
                 )
-                f.write(
-                    f"Declare bdaddr='{(paged_nap>>8)&0xFF:02X}:{paged_nap&0xFF:02X}:{paged_uap:02X}:{(paged_lap>>16)&0xFF:02X}:{(paged_lap>>8)&0xFF:02X}:{paged_lap&0xFF:02X}'\n"
-                )
+                primary = (paged_nap, paged_uap, paged_lap)
             else:
                 pref_laps = [lp for lp in declared if master_nap_by_lap and lp in master_nap_by_lap]
                 first_lap = pref_laps[0] if pref_laps else next(iter(declared.keys()))
-                first_uap = declared[first_lap]
                 if (not bootstrap_piconet) and (first_lap in has_real_fhs) and (slave_addr is not None):
-                    f.write(
-                        f"Declare bdaddr='{(slave_nap>>8)&0xFF:02X}:{slave_nap&0xFF:02X}:{slave_uap:02X}:{(slave_lap>>16)&0xFF:02X}:{(slave_lap>>8)&0xFF:02X}:{slave_lap&0xFF:02X}'\n"
-                    )
+                    primary = (slave_nap, slave_uap, slave_lap)
                 else:
-                    first_nap = (master_nap_by_lap or {}).get(first_lap, 0)
-                    f.write(
-                        f"Declare bdaddr='{(first_nap>>8)&0xFF:02X}:{first_nap&0xFF:02X}:{first_uap:02X}:{(first_lap>>16)&0xFF:02X}:{(first_lap>>8)&0xFF:02X}:{first_lap&0xFF:02X}'\n"
+                    primary = (
+                        (master_nap_by_lap or {}).get(first_lap, 0),
+                        declared[first_lap],
+                        first_lap,
                     )
+        known = {}
+        if pair_addrs:
+            for nap_i, uap_i, lap_i in pair_addrs:
+                known[lap_i & 0xFFFFFF] = (nap_i & 0xFFFF, uap_i & 0xFF, lap_i & 0xFFFFFF)
+        if slave_addr is not None and (slave_addr[0] & 0xFFFF):
+            known[slave_addr[2] & 0xFFFFFF] = (
+                slave_addr[0] & 0xFFFF, slave_addr[1] & 0xFF, slave_addr[2] & 0xFFFFFF,
+            )
+        if master_nap_by_lap:
+            for lap_i, nap_i in master_nap_by_lap.items():
+                lap_i &= 0xFFFFFF
+                if nap_i and lap_i in declared:
+                    known[lap_i] = (nap_i & 0xFFFF, declared[lap_i] & 0xFF, lap_i)
+        declare_addrs = []
+        if primary is not None:
+            primary = (primary[0] & 0xFFFF, primary[1] & 0xFF, primary[2] & 0xFFFFFF)
+            known.setdefault(primary[2], primary)
+        for lap_i in sorted(known):
+            if primary is None or lap_i != primary[2]:
+                declare_addrs.append(known[lap_i])
+        if primary is not None:
+            declare_addrs.append(known.get(primary[2], primary))
+        for nap_i, uap_i, lap_i in declare_addrs:
+            f.write(ellisys_declare_bdaddr(nap_i, uap_i, lap_i) + "\n")
 
         last_ts = -1
         for (ts, _ord, rest) in events:
@@ -2989,7 +3043,7 @@ def write_ellisys_bredr_bttrp(
             last_ts = ts_out
             f.write(f"Item time={ts_out} {rest}\n")
 
-    return len(filtered)
+    return len(events) if strict_raw else len(filtered)
 
 
 _SCO_PCAP_TYPES = {"HV1", "HV2", "HV3", "DV"}
@@ -3280,11 +3334,15 @@ def parse_dualmode_stream(
             if (not is_br_id_hdr)
             else None
         )
+        if cut is None and pos + 32 + aligned_pay > n:
+            cut = n
         if cut is not None:
             actual_pay = min(pay_len, cut - (pos + 32))
             if magic == PFBR_MAGIC and actual_pay >= 8:
                 if filter_laps is None or (id_val & 0xFFFFFF) in filter_laps:
                     br_frames.append({
+                        "bin_offset": pos,
+                        "capture_truncated": actual_pay < pay_len,
                         "ver_flags": ver_flags,
                         "rf_ch": rf_ch,
                         "ts_ns": ts_ns,
@@ -3304,6 +3362,7 @@ def parse_dualmode_stream(
             ble_buf.extend(raw_bytes[pos : pos + 32 + aligned_pay])
         elif filter_laps is None or (id_val & 0xFFFFFF) in filter_laps:
             br_frames.append({
+                "bin_offset": pos,
                 "ver_flags": ver_flags,
                 "rf_ch": rf_ch,
                 "ts_ns": ts_ns,
@@ -3335,6 +3394,7 @@ def parse_dualmode_stream(
         lap = klap & 0xFFFFFF
         anchors.setdefault(lap, {}).setdefault(int(kt0), (kuap & 0xFF, kclk27 & 0x07FFFFFF))
         uap_by_lap[lap] = kuap & 0xFF
+    sources = {(lap, ts): "LOG" for lap, entries in anchors.items() for ts in entries}
     clk_lock = auto_recover_uap_and_clk(br_frames, uap_by_lap)
 
     # Harvest exact 27-bit Master CLK[27:1] from any real CRC-verified FHS frame in the capture
@@ -3437,6 +3497,7 @@ def parse_dualmode_stream(
                     )
                     continue
                 anchors.setdefault(m_lap, {}).setdefault(t_anc, (m_uap, c_anc))
+                sources.setdefault((m_lap, t_anc), "FHS_ALIGNED" if d_used else "FHS")
                 uap_by_lap[m_lap] = m_uap
                 align_note = f", aligned {d_used:+d} slots ({hec_ok_n}/{follow_n} HEC)" if d_used != 0 else ""
                 print(
@@ -3516,6 +3577,7 @@ def parse_dualmode_stream(
                             method_s = f"AFH({n_afh}ch)"
                 if conf >= 0.75 and margin >= 2:
                     anchors[klap] = {t_win: (luap, clk27)}
+                    sources[klap, t_win] = "HOP"
                     win_t_s = (t_win - t_stream0) / 1e9
                     print(
                         f"[CLK27-Solve] LAP=0x{klap:06X} UAP=0x{luap:02X} -> "
@@ -3530,17 +3592,28 @@ def parse_dualmode_stream(
     for klap, frames in by_lap.items():
         if klap not in (BT_GIAC_LAP, BT_LIAC_LAP):
             _assign_clock_segments(frames, klap, anchors.get(klap, {}), clk_lock.get(klap), uap_by_lap.get(klap))
+        segment = 0
+        for j, fr in enumerate(frames):
+            anchor = fr.get("_clock_anchor")
+            if (not j or anchor != frames[j-1].get("_clock_anchor")
+                    or fr["ts_ns"] - frames[j-1]["ts_ns"] >= 1_000_000_000):
+                segment += 1
+            fr["clock_segment"] = f"{klap:06X}:{segment}"
+            fr["clock_source"] = sources.get((klap, anchor[2]), "LOCAL") if anchor else "NONE"
 
     decoded_br = []
     n_fr = len(br_frames)
     for i, fr in enumerate(br_frames):
         if n_fr >= 4000 and i % 4000 == 0:
             print(f"[Decode] {i}/{n_fr} Classic frames", flush=True)
-        decoded_br.append(decode_pfbr_frame(
+        packet = decode_pfbr_frame(
             fr, uap_by_lap,
             clk_lock_by_lap={fr["lap"]: fr["_clock_anchor"]} if "_clock_anchor" in fr else None,
             esco_len_by_lt=esco_len_by_lt,
-        ))
+        )
+        packet.update(bin_offset=fr["bin_offset"], capture_truncated=fr.get("capture_truncated", False),
+                      clock_segment=fr["clock_segment"], clock_source=fr["clock_source"])
+        decoded_br.append(packet)
     if n_fr >= 4000:
         print(f"[Decode] {n_fr}/{n_fr} Classic frames", flush=True)
     return decoded_br, bytes(ble_buf)
@@ -3972,7 +4045,8 @@ def run_stage5e_self_test() -> int:
     )
     lines_plain = out_plain.read_text(encoding="ascii").splitlines()
     lines_enc = out_enc.read_text(encoding="ascii").splitlines()
-    assert lines_plain[3] == "Declare bdaddr='4C:82:0C:37:5F:CA'", lines_plain[3]
+    assert ellisys_declare_bdaddr(master_nap, master_uap, master_lap) in lines_plain, lines_plain[:6]
+    assert ellisys_declare_bdaddr(*slave_addr) in lines_plain, lines_plain[:6]
     q = chr(34)
     fhs_lines = [
         (idx, l) for idx, l in enumerate(lines_enc)
@@ -4301,7 +4375,7 @@ def run_stage5e_self_test() -> int:
     raw_items = [l for l in raw_lines if l.startswith("Item ")]
     assert len(raw_items) == 3, f"Expected 3 real OTA items in raw_ota bttrp, got {len(raw_items)}"
     assert "rawdata=" not in raw_items[0] and "rfchannel=43" in raw_items[0], f"Bad ID item: {raw_items[0]}"
-    assert "Declare bdaddr='E0:0A:F6:84:8C:7E'" in hyb_lines, f"Missing Role-Switch Declare bdaddr in hyb: {hyb_lines[:5]}"
+    assert ellisys_declare_bdaddr(0xE00A, 0xF6, 0x848C7E) in hyb_lines, f"Missing Role-Switch Declare bdaddr in hyb: {hyb_lines[:5]}"
     assert len(hyb_items) == 18 and any("rfchannel=37 clock=66" in x for x in hyb_items), (
         f"Expected 15-frame t=0 Role-Switch MAC-completion + 3 real items in hyb, got {len(hyb_items)}"
     )
@@ -4364,7 +4438,7 @@ def run_stage5e_self_test() -> int:
     assert n_nosynth == 4 and len([l for l in ns_lines if l.startswith("Item ")]) == 4, (
         f"Expected exactly 4 real OTA items (no synthetic LMP), got {len(ns_lines)}"
     )
-    assert "Declare bdaddr='64:8F:DB:AD:E9:FC'" in ns_lines, f"Wrong raw_ota Declare bdaddr: {ns_lines[:5]}"
+    assert ellisys_declare_bdaddr(0x648F, 0xDB, 0xADE9FC) in ns_lines, f"Wrong raw_ota Declare bdaddr: {ns_lines[:5]}"
 
     # 3) Verify Re-Bootstrap succeeds even with Peer Paging IDs 1ms before reconnect & no foreign frames interleave inside RS
     lmp_enc_pdu = bytes([0x03 | (1 << 2) | (2 << 3), (15 << 1) | 0, 1])  # LMP_encryption_mode_req(1)
@@ -4436,7 +4510,7 @@ def run_stage5e_self_test() -> int:
     mc_lines = ota_mc_out.read_text(encoding="ascii").splitlines()
     mc_items = [l for l in mc_lines if l.startswith("Item ")]
     assert n_mc == 4, f"Expected input count=4, got {n_mc}"
-    assert "Declare bdaddr='E0:0A:F6:84:8C:7E'" in mc_lines, f"Missing Central Declare bdaddr: {mc_lines[:5]}"
+    assert ellisys_declare_bdaddr(0xE00A, 0xF6, 0x848C7E) in mc_lines, f"Missing Central Declare bdaddr: {mc_lines[:5]}"
     assert len(mc_items) == 15, f"Expected 13-frame RS + POLL + LMP_accepted (15 items), got {len(mc_items)}"
     assert f"clock={(s9_clk0 + 8) & 0x0FFFFFFF} " in mc_items[13] and f"clock={(s9_clk0 + 40) & 0x0FFFFFFF} " in mc_items[14], (
         f"POLL/LMP clocks altered in ota_mac_complete: {mc_items[13:]}"
@@ -4722,6 +4796,27 @@ def parse_cli_args_helpers(
     return uap_extra, master_nap_by_lap, esco_len_by_lt, s_addr
 
 
+def read_clock_log(path: Path):
+    """Read only the timestamped HOP TRACK commands from a matching receiver log."""
+    history = {}
+    with path.open(encoding="utf-8-sig", errors="replace") as log:
+        for number, line in enumerate(log, 1):
+            _, marker, args = line.partition("command: HOP TRACK ")
+            if not marker:
+                continue
+            try:
+                lap, uap, clk, ts = args.split()[:4]
+                lap, uap, clk, ts = int(lap, 16), int(uap, 16), int(clk, 16), int(ts)
+                if not (0 <= lap < 1 << 24 and 0 <= uap < 256 and 0 <= clk < 1 << 27 and ts >= 0):
+                    raise ValueError
+            except ValueError:
+                raise ValueError(f"Invalid HOP TRACK record at {path}:{number}") from None
+            history.setdefault(lap, []).append((uap, clk, ts))
+    if not history:
+        raise ValueError(f"No HOP TRACK records in {path}")
+    return history
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Stage 5 Dual-Mode BLE + Classic BR/EDR Decoder -> Wireshark DLT=255 & Ellisys"
@@ -4730,6 +4825,9 @@ def main():
     parser.add_argument("--self-test-5e", action="store_true", help="Run Stage 5E eSCO/BR/Ciphertext/48b-MAC self-test")
     parser.add_argument("--sim-hex", type=str, default=None, help="Parse Vivado xsim 64-bit DMA hex output")
     parser.add_argument("--bin", type=str, default=None, help="Parse raw DDR3 DMA dump containing PFBS/PFBR frames")
+    parser.add_argument("--clock-log", type=Path, help="Receiver log from this capture with HOP TRACK timestamps")
+    parser.add_argument("--diagnostics", action="store_true",
+                        help="Also export strict and verified BR/EDR views plus a per-record L2CAP CSV")
     parser.add_argument("--lap-uap", action="append", default=[], help="Known LAP:UAP pair, e.g. 0xAABBCC:0x33")
     parser.add_argument("--master-addr", action="append", default=[], help="Full 48-bit Central BD_ADDR, e.g. 4C:82:0C:37:5F:CA")
     parser.add_argument("--slave-addr", type=str, default=None, help="Full 48-bit Peripheral BD_ADDR, e.g. 30:4A:C4:60:60:05")
@@ -4768,6 +4866,10 @@ def main():
         return
 
     keep_laps = {int(x, 0) & 0xFFFFFF for x in args.filter_lap} if args.filter_lap else None
+    try:
+        history = read_clock_log(args.clock_log) if args.clock_log else None
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     br_pkts, ble_raw = parse_dualmode_stream(
         raw,
         uap_by_lap=uap_map,
@@ -4776,6 +4878,7 @@ def main():
         filter_laps=keep_laps,
         start_sec=args.start_sec,
         end_sec=args.end_sec,
+        clock_history=history,
     )
 
     if keep_laps is not None:
@@ -4814,6 +4917,15 @@ def main():
             f"t={p['ts_ns']/1e3:9.1f}us | {st:8s} | {p['pkt_type']:10s} | "
             f"LAP=0x{p['lap']:06X} (err={p['ac_err']}) | RSSI={p['rssi_dbm']}dBm | {p['details']}"
         )
+
+    if args.diagnostics:
+        from bt_l2cap_validator import write_diagnostics
+        stats = write_diagnostics(
+            br_pkts, out_base, write_ellisys_bredr_bttrp,
+            master_nap_by_lap=master_nap_by_lap or None,
+            slave_addr=slave_addr,
+        )
+        print(f"[BR/EDR diagnostics] {out_base}_diagnostics.csv | {stats}")
 
     if br_pkts:
         br_pcap = out_base.parent / f"{out_base.name}_bredr.pcap"
