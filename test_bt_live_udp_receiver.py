@@ -199,7 +199,7 @@ class CaptureTests(unittest.TestCase):
                         self.assertNotIn("pair_addrs", call.kwargs)
                         self.assertEqual(call.kwargs["slave_addr"], (0x200, 2, B))
                 self.assertTrue(raw.kwargs["raw_ota"])
-                self.assertTrue(raw.kwargs["ota_mac_complete"])
+                self.assertFalse(raw.kwargs["ota_mac_complete"])
                 self.assertFalse(raw.kwargs["bootstrap_piconet"])
                 self.assertFalse(raw.kwargs["infer_missing_lmp_enc_reqs"])
                 if "pair" in opts:

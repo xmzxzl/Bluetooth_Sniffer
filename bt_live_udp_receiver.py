@@ -1157,12 +1157,12 @@ def run_receiver(args: argparse.Namespace) -> int:
             keep_encrypted=keep_enc,
             master_nap_by_lap=master_nap_by_lap or None,
             infer_missing_lmp_enc_reqs=False,
-            ota_mac_complete=True,
+            ota_mac_complete=False,
             raw_ota=True,
             **raw_roles,
         )
         print(f"  -> Wireshark DLT=255 ({n_w} pkts): {br_pcap}")
-        print(f"  -> Ellisys Raw-OTA (captured packets + peripheral address, {n_eraw} pkts): {br_raw_bttrp}")
+        print(f"  -> Ellisys Raw-OTA (100% pure OTA + Declare bdaddr, {n_eraw} pkts): {br_raw_bttrp}")
 
         # Collect ALL complete 3/3 handshakes across repeated disconnect/reconnect cycles
         all_hs: List[Tuple[int, int]] = []

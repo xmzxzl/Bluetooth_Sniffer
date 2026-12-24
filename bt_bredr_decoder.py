@@ -4839,10 +4839,10 @@ def main():
             master_nap_by_lap=master_nap_by_lap or None,
             slave_addr=slave_addr,
             infer_missing_lmp_enc_reqs=False,
-            ota_mac_complete=slave_addr is not None and (slave_addr[0] & 0xFFFF) != 0,
+            ota_mac_complete=False,
             raw_ota=True,
         )
-        print(f"[Ellisys Raw-OTA]  已导出 {n_eb_raw} 个可表示的实收包 -> {br_raw_bttrp}")
+        print(f"[Ellisys Raw-OTA]  已导出 {n_eb_raw} 个纯空口实收包 (0 合成帧, 仅含 MAC 声明) -> {br_raw_bttrp}")
 
     if ble_raw and keep_laps is None:
         all_air, _, meta_list, conns = analyze_stage3_stream(ble_raw)
