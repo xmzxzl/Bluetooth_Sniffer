@@ -38,6 +38,12 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
+一键扫描空口活跃链路（未知 MAC 时先列出 Classic / BLE 双方 MAC、设备名和推荐抓包命令，默认扫 15s 不落盘）：
+
+```powershell
+.\.venv\Scripts\python.exe bt_live_udp_receiver.py --board-ip 192.168.1.10 --bind-ip 192.168.1.100 --scan-links
+```
+
 BLE 1M/2M 抓包。识别到当前固件后会打开 BLE 跳频，并导出 BLE 的 `.bttrp` 和 `.pcap`：
 
 ```powershell
@@ -46,16 +52,18 @@ BLE 1M/2M 抓包。识别到当前固件后会打开 BLE 跳频，并导出 BLE 
 
 只要固定在 2422 MHz、不让 BLE 跳频时，加上 `--ble-no-hop`。已知连接接入地址时使用 `--ble-aa 1:0x50655DAB:0xA1B2C3`。
 
-Classic 双向抓包：
+Classic 双向抓包（输出自动归档到 `sim_data/YYYYMMDD_HHMMSS-HHMMSS/`，默认只打印关键里程碑，加 `--log-level detail` 查看详细日志）：
 
 ```powershell
-.\.venv\Scripts\python.exe bt_live_udp_receiver.py --board-ip 192.168.1.10 --bind-ip 192.168.1.100 --pair AA:BB:CC:DD:EE:FF 11:22:33:44:55:66 --duration 30 --out-prefix sim_data/classic_live
+.\.venv\Scripts\python.exe bt_live_udp_receiver.py --board-ip 192.168.1.10 --bind-ip 192.168.1.100 --pair AA:BB:CC:DD:EE:FF 11:22:33:44:55:66 --duration 0 --out-prefix sim_data/classic_live
 ```
+
+更多抓包参数、SC 加密握手说明、离线扫描（`bt_air_link_scanner.py`）与排查见 [docs/使用说明.md](docs/使用说明.md)。
 
 回归：
 
 ```powershell
-.\.venv\Scripts\python.exe -B -m unittest test_bt_bredr_decoder test_bt_classic_hop_tracker test_bt_live_udp_receiver
+.\.venv\Scripts\python.exe -B -m unittest test_bt_bredr_decoder test_bt_l2cap_validator test_bt_classic_hop_tracker test_bt_live_udp_receiver
 ```
 
 这个目录没有新的比特流。`system_top.xsa` 是整理前已经导出的硬件描述，不能用来判断后来的源码修改是否已经上板。

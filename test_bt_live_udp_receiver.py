@@ -112,9 +112,11 @@ class CaptureTests(unittest.TestCase):
 
     def capture(self, packets, firmware="SNF10", **options):
         options.setdefault("no_timestamp", True)
+        options.setdefault("out_prefix", str(self.base))
+        options.setdefault("duration", 0)
         args = argparse.Namespace(
-            board_ip="127.0.0.1", board_port=5000, local_port=0, duration=0,
-            out_prefix=str(self.base), lap=None, lap_uap=[], max_err=4,
+            board_ip="127.0.0.1", board_port=5000, local_port=0,
+            lap=None, lap_uap=[], max_err=4,
             ble_en=None, br_en=None, edr_phase=None, thresh=None, wireshark_pipe=False,
             verbose=False, send_stop=False, **options,
         )
@@ -243,7 +245,7 @@ class CaptureTests(unittest.TestCase):
         )).astype(np.int32))
         stale_sess = Mock(
             target_lap=lap, known_uap=uap, state="PAGE_WATCH",
-            lock={"uap": uap, "clk27_1": true_clk - 4, "ts_anchor_ns": 1_000_000_000},
+            lock={"lap": lap, "uap": uap, "clk27_1": true_clk - 4, "ts_anchor_ns": 1_000_000_000},
         )
         stale_sess.effective_ts_anchor_ns.return_value = 1_000_000_000
         framer = rx.LiveStreamFramer({lap: uap}, hop_session=stale_sess, show_detail=False)
@@ -256,16 +258,164 @@ class CaptureTests(unittest.TestCase):
             framer._check_live_lmp_handshake(fr)
         self.assertIn("LMP_au_rand CAUGHT!", out.getvalue())
 
+        # Also verify a cross-peer lock (lock["lap"] == B with different UAP) never clobbers A's UAP.
+        cross_sess = Mock(
+            target_lap=lap, known_uap=uap, state="TRACKING",
+            lock={"lap": B, "uap": uap ^ 0xAA, "clk27_1": true_clk, "ts_anchor_ns": 1_000_000_000},
+        )
+        cross_sess.effective_ts_anchor_ns.return_value = 1_000_000_000
+        framer2 = rx.LiveStreamFramer({lap: uap, B: uap ^ 0xAA}, hop_session=cross_sess, show_detail=False)
+        out2 = io.StringIO()
+        with redirect_stdout(out2):
+            framer2._check_live_lmp_handshake(fr)
+        self.assertIn("LMP_au_rand CAUGHT!", out2.getvalue())
+
     def test_output_prefix_uses_timestamp_folder_by_default(self):
+        import time as _time
+        t_start = _time.strptime("20261224_170044", "%Y%m%d_%H%M%S")
+        t_end = _time.strptime("20261224_170215", "%Y%m%d_%H%M%S")
+        t_next = _time.strptime("20261225_000112", "%Y%m%d_%H%M%S")
         with patch.object(rx, "parse_dualmode_stream", return_value=([], b"")):
-            with patch("bt_bredr_decoder.time.strftime", return_value="20261224_165258"):
+            with patch("bt_live_udp_receiver.time.localtime", side_effect=[t_start, t_end]):
                 _, log = self.capture([datagram(1, frame(A, 1))], pair=PAIR, no_timestamp=False)
-        expected = self.base.parent / "20261224_165258" / f"{self.base.name}.bin"
+        expected = self.base.parent / "20261224_170044-170215" / f"{self.base.name}.bin"
         self.assertTrue(expected.exists(), log)
+        self.assertFalse((self.base.parent / "20261224_170044").exists())
         self.assertIn(str(expected), log)
-        # Idempotent if parent folder is already YYYYMMDD_HHMMSS
-        nested = self.base.parent / "20261224_165258" / "br_test"
-        self.assertEqual(rx.apply_timestamp_dir(nested), nested)
+        # Cross-midnight format includes end date; already-ranged parent folder is idempotent
+        self.assertEqual(
+            rx.apply_timestamp_dir(self.base, t_start, t_next),
+            self.base.parent / "20261224_170044-20261225_000112" / self.base.name,
+        )
+        nested = self.base.parent / "20261224_170044-170215" / "br_test"
+        self.assertEqual(rx.apply_timestamp_dir(nested, t_start, t_end), nested)
+
+    def test_live_sc_handshake_warns_on_single_au_rand_and_passes_on_two(self):
+        import numpy as np
+        d = rx.bt_bredr_decoder
+        uap, lap, clk = 0x56, A, 16
+
+        def mk_dm1(lmp_body, ts_ns):
+            pay_hdr = bytes([0x03 | (1 << 2) | (len(lmp_body) << 3)]) + lmp_body
+            crc = d.bits_to_bytes_lsb(d.bt_crc16(d.bytes_to_bits_lsb(pay_hdr), uap))
+            hdr3 = d.build_br_hdr3(1, 3, 1, 1, 0, uap)
+            w = d.bt_whiten(np.concatenate((d.bytes_to_bits_lsb(hdr3)[:18], d.bytes_to_bits_lsb(pay_hdr + crc))), clk)
+            air_b = d.bits_to_bytes_lsb(np.concatenate((
+                [1, 0, 1, 0], d.fec13_encode(w[:18]), d.fec23_encode(w[18:]), [0] * 6,
+            )).astype(np.int32))
+            return dict(ver_flags=0x5200, phy=2, rf_ch=10, ts_ns=ts_ns, rssi_raw=12000,
+                        noise_raw=80, cfo_raw=0, lap=lap, seq=1, pay_bytes=air_b)
+
+        # Case 1: SC (2 distinct SRES) but only 1 AU_RAND -> must warn INCOMPLETE (SC 1/2)
+        framer = rx.LiveStreamFramer({lap: uap}, show_detail=False)
+        out1 = io.StringIO()
+        with redirect_stdout(out1):
+            framer._check_live_lmp_handshake(mk_dm1(bytes([(11 << 1)]) + b"\x11" * 16, 1_000_000_000))
+            framer._check_live_lmp_handshake(mk_dm1(bytes([(12 << 1)]) + b"\xaa\xbb\xcc\xdd", 1_005_000_000))
+            framer._check_live_lmp_handshake(mk_dm1(bytes([(12 << 1)]) + b"\x11\x22\x33\x44", 1_007_000_000))
+            framer._check_live_lmp_handshake(mk_dm1(bytes([(17 << 1)]) + b"\x99" * 16, 1_015_000_000))
+        self.assertIn("2nd LMP_au_rand (SC 1/2)", out1.getvalue())
+        self.assertNotIn("COMPLETE 3/3 HANDSHAKE", out1.getvalue())
+
+        # Case 2: SC with 2 distinct AU_RAND + SRES + START_ENC -> COMPLETE [SC 2/2 AU_RAND]
+        framer2 = rx.LiveStreamFramer({lap: uap}, show_detail=False)
+        out2 = io.StringIO()
+        with redirect_stdout(out2):
+            framer2._check_live_lmp_handshake(mk_dm1(bytes([(11 << 1)]) + b"\x11" * 16, 1_000_000_000))
+            framer2._check_live_lmp_handshake(mk_dm1(bytes([(11 << 1)]) + b"\x22" * 16, 1_002_000_000))
+            framer2._check_live_lmp_handshake(mk_dm1(bytes([(12 << 1)]) + b"\xaa\xbb\xcc\xdd", 1_005_000_000))
+            framer2._check_live_lmp_handshake(mk_dm1(bytes([(17 << 1)]) + b"\x99" * 16, 1_015_000_000))
+        self.assertIn("COMPLETE 3/3 HANDSHAKE #1 CAUGHT", out2.getvalue())
+        self.assertIn("[SC 2/2 AU_RAND]", out2.getvalue())
+
+    def test_air_link_scanner_classic_fhs_lmp_names_and_ble(self):
+        from analyze_ble_ila import BLE_ADV_AA, BLE_CRC_INIT, ble_crc24
+        from ble_sniffer_stage3_host import build_pfbs_frame
+        from bt_air_link_scanner import analyze_air_links, format_air_links_report
+
+        d = rx.bt_bredr_decoder
+        # FHS payloads: A (11:22:41:12:34:56) pages B (33:44:92:AB:CD:EF), then B role-switches on A
+        fhs_a_pay = d.build_fhs_rawdata(A, 0x41, 0x92, 1, 0x00100, master_nap=0x1122)[3:21]
+        fhs_b_pay = d.build_fhs_rawdata(B, 0x92, 0x41, 1, 0x00200, master_nap=0x3344)[3:21]
+        fhs_inq_arr = bytearray(d.build_fhs_rawdata(0x778899, 0x55, 0x00, 0, 0x00300, master_nap=0xAA55)[3:21])
+        fhs_inq_arr[7] |= (1 << 2)  # FHS bit 58 = EIR=1
+        fhs_inq_pay = bytes(fhs_inq_arr)
+
+        def lmp_name_pkt(lap, uap, ts_ns, tid, off, total_len, frag):
+            body = bytes([(2 << 1) | (tid & 1), off, total_len]) + frag
+            pay = bytes([0x03 | (len(body) << 3)]) + body
+            return dict(lap=lap, uap=uap, rf_ch=10, ts_ns=ts_ns, rssi_dbm=-30,
+                        hec_ok=True, crc_ok=True, pkt_type_id=0x3, rate_code=0, payload_bytes=pay)
+
+        eir_name = b"InqSpeaker"
+        eir_ad = bytes([1 + len(eir_name), 0x09]) + eir_name
+        eir_pay = bytes([0x03 | (len(eir_ad) << 3)]) + eir_ad
+
+        br_pkts = [
+            # Page FHS from A on B's DAC + Role Switch FHS from B on A's CAC
+            dict(lap=B, uap=0x92, rf_ch=12, ts_ns=1_000_000_000, rssi_dbm=-28, hec_ok=True, crc_ok=True, pkt_type_id=0x2, payload_bytes=fhs_a_pay),
+            dict(lap=A, uap=0x41, rf_ch=20, ts_ns=1_010_000_000, rssi_dbm=-26, hec_ok=True, crc_ok=True, pkt_type_id=0x2, payload_bytes=fhs_b_pay),
+            # Multi-fragment Peripheral name (tid=0 on Master A) + Central name (tid=1 on Master A)
+            lmp_name_pkt(A, 0x41, 1_020_000_000, 0, 0, 18, b"PhonePeer_Long"),
+            lmp_name_pkt(A, 0x41, 1_022_000_000, 0, 14, 18, b"Name"),
+            lmp_name_pkt(A, 0x41, 1_025_000_000, 1, 0, 7, b"MyBuds1"),
+            # Solo active Classic link (no FHS)
+            *[dict(lap=0x554433, uap=0x77, rf_ch=5 + i, ts_ns=1_030_000_000 + i * 1_000_000,
+                   rssi_dbm=-45, hec_ok=True, crc_ok=False, pkt_type_id=0x1, payload_bytes=b"") for i in range(4)],
+            # Noise LAP (only 1 packet -> filtered out)
+            dict(lap=0x999999, uap=0x11, rf_ch=1, ts_ns=1_040_000_000, rssi_dbm=-80, hec_ok=True, crc_ok=False, pkt_type_id=0x1, payload_bytes=b""),
+            # Inquiry FHS + EIR on GIAC
+            dict(lap=d.BT_GIAC_LAP, uap=0x00, rf_ch=30, ts_ns=1_050_000_000, rssi_dbm=-40, hec_ok=True, crc_ok=True, pkt_type_id=0x2, payload_bytes=fhs_inq_pay),
+            dict(lap=d.BT_GIAC_LAP, uap=0x00, rf_ch=31, ts_ns=1_051_000_000, rssi_dbm=-40, hec_ok=True, crc_ok=True, pkt_type_id=0x3, payload_bytes=eir_pay),
+        ]
+
+        # BLE ADV_IND (named) + CONNECT_IND + BLE Data
+        adv_addr = bytes([0x66, 0x55, 0x44, 0x33, 0x22, 0x11])
+        init_addr = bytes([0xFF, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA])
+        ble_name = b"Mi Band 9"
+        ad_payload = adv_addr + bytes([1 + len(ble_name), 0x09]) + ble_name
+        adv_pdu = bytes([0x00, len(ad_payload)]) + ad_payload
+        adv_crc = ble_crc24(adv_pdu, crc_init=BLE_CRC_INIT)
+        conn_aa = 0x50655DAB
+        ll_data = struct.pack("<I", conn_aa) + b"\x11\x22\x33" + struct.pack("<BHHHH", 2, 0, 24, 0, 100) + b"\xFF\xFF\xFF\xFF\x1F" + bytes([0x07])
+        conn_pdu = bytes([0x45, 34]) + init_addr + adv_addr + ll_data
+        conn_crc = ble_crc24(conn_pdu, crc_init=BLE_CRC_INIT)
+        ble_raw = (
+            build_pfbs_frame(1, 0, 37, 1_100_000_000, BLE_ADV_AA, adv_pdu, BLE_CRC_INIT)
+            + build_pfbs_frame(2, 0, 37, 1_110_000_000, BLE_ADV_AA, conn_pdu, BLE_CRC_INIT)
+            + build_pfbs_frame(3, 1, 0, 1_120_000_000, conn_aa, b"\x01\x00", 0x332211)
+        )
+
+        rep = analyze_air_links(br_pkts, ble_raw)
+        self.assertEqual(len(rep["classic_links"]), 2)
+        paired = rep["classic_links"][0]
+        self.assertTrue(paired["both_full_mac"])
+        self.assertEqual({paired["a_mac"], paired["b_mac"]}, {"11:22:41:11:22:33", "33:44:92:44:55:66"})
+        self.assertEqual({paired["a_name"], paired["b_name"]}, {"MyBuds1", "PhonePeer_LongName"})
+        self.assertEqual(rep["classic_links"][1]["a_mac"], "??:??:77:55:44:33")
+        self.assertEqual(len(rep["classic_inquiry"]), 1)
+        self.assertEqual(rep["classic_inquiry"][0]["name"], "InqSpeaker")
+        self.assertEqual(len(rep["ble_links"]), 1)
+        self.assertEqual(rep["ble_links"][0]["adv_name"], "Mi Band 9")
+        txt = format_air_links_report(rep)
+        self.assertIn("--pair ", txt)
+        self.assertIn("PhonePeer_LongName", txt)
+        self.assertIn("Mi Band 9", txt)
+
+    def test_scan_links_live_loopback_no_files_created(self):
+        with patch.object(rx, "parse_dualmode_stream", return_value=([], b"")):
+            cmds, log = self.capture(
+                [datagram(1, frame(A, 1))],
+                scan_links=True,
+                out_prefix=None,
+                duration=0.35,
+            )
+        self.assertIn("MODE 1 1 0 4 1", cmds)
+        self.assertIn("HOP SWEEP 200", cmds)
+        self.assertIn("BLE TRACK ON", cmds)
+        self.assertIn("HOP STOP", cmds)
+        self.assertIn("空口活跃链路扫描结果", log)
+        self.assertEqual(list(self.base.parent.glob("*")), [])
 
 
 if __name__ == "__main__":

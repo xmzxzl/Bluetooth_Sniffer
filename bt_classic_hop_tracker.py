@@ -1130,6 +1130,9 @@ class ClassicHopTrackSession:
         self.clock_history: Dict[int, List[Tuple[int, int, int]]] = {}
         self._page_clock_hints: Dict[int, Tuple[int, int]] = {}
         self._pending_switch: Optional[_PendingSwitch] = None
+        self._pending_afh: Optional[Tuple[int, bool, int]] = None
+        self._exact_afh_guard_until_clk: Optional[int] = None
+        self._last_fast_basic_ts_ns: int = 0
         self._pair_id_ts: List[int] = []
 
         if target_lap is None and self.pair_addrs is not None:
@@ -1444,6 +1447,9 @@ class ClassicHopTrackSession:
         ):
             self.awaiting_reconnect = True
             self._pending_switch = None
+            self._pending_afh = None
+            self._exact_afh_guard_until_clk = None
+            self._last_fast_basic_ts_ns = 0
             self.lock["afh_en"] = False
             self.lock["afh_map"] = FULL_AFH_MAP
             self.hit_window.clear()
@@ -1478,6 +1484,7 @@ class ClassicHopTrackSession:
         focus_target: bool,
         gen: int,
         enqueue: bool,
+        basic_only: bool = False,
     ) -> Optional[str]:
         clk_lock = auto_recover_uap_and_clk(frames_snap, uap_map_snap, verbose=self.verbose)
         if target_lap not in clk_lock:
@@ -1489,9 +1496,36 @@ class ClassicHopTrackSession:
         hec_list = [d for d in dec_list if d.get("hec_ok")]
         all_obs, even_obs, obs_chs = _dedup_slot_obs(hec_list, t0, c0)
         cands = [c0, c0 ^ 0x20]
-        lock_res = _solve_afh_or_basic(
-            target_lap, uap, c0, t0, all_obs, even_obs, obs_chs, cands
-        )
+        if basic_only:
+            if len(all_obs) > 64:
+                idxs = np.linspace(0, len(all_obs) - 1, 64, dtype=np.int32)
+                eval_all = [all_obs[int(i)] for i in idxs]
+            else:
+                eval_all = all_obs
+            if len(eval_all) < 12:
+                return None
+            bclk, bhits, btot, bconf, bmargin = solve_clk27_vectorized(
+                uap, target_lap, eval_all, cands, afh_en=False, afh_map=FULL_AFH_MAP
+            )
+            if not (bconf >= 0.85 and bmargin >= 3):
+                return None
+            lock_res = {
+                "method": "BASIC79",
+                "lap": target_lap,
+                "uap": uap,
+                "clk27_1": bclk,
+                "ts_anchor_ns": t0,
+                "afh_en": False,
+                "afh_map": FULL_AFH_MAP,
+                "hits": bhits,
+                "total": btot,
+                "confidence": bconf,
+                "margin": bmargin,
+            }
+        else:
+            lock_res = _solve_afh_or_basic(
+                target_lap, uap, c0, t0, all_obs, even_obs, obs_chs, cands
+            )
         if lock_res is None:
             return None
         if self.pair_laps and lock_res.get("confidence", 0.0) < 0.80:
@@ -1509,6 +1543,8 @@ class ClassicHopTrackSession:
             self.known_uap = uap
             self.uap_by_lap[target_lap] = uap
             self._pending_switch = None
+            self._pending_afh = None
+            self._exact_afh_guard_until_clk = None
             self._record_anchor(target_lap, uap, lock_res["clk27_1"], lock_res["ts_anchor_ns"])
             self.lock = lock_res
             self.state = "TRACKING"
@@ -1544,6 +1580,7 @@ class ClassicHopTrackSession:
         if (
             self.state == "TRACKING"
             and not self.awaiting_reconnect
+            and self._pending_afh is None
             and (time.monotonic() - self.lock_wall_t) >= 1.5
             and dm >= 12
             and dm > dh
@@ -1742,6 +1779,9 @@ class ClassicHopTrackSession:
             self._silent_refine_fails = 0
             self._reset_pc_drift()
             self._pending_switch = None
+            self._pending_afh = None
+            self._exact_afh_guard_until_clk = None
+            self._last_fast_basic_ts_ns = 0
             self.raw_frames = []
             for lp in self.pair_laps:
                 self.pair_raw_frames[lp] = []
@@ -1912,31 +1952,46 @@ class ClassicHopTrackSession:
             can_solve_wall = (not self.wall_throttle) or (self.last_solve_t == 0.0) or ((now_s - self.last_solve_t) >= 1.5)
             can_solve_ts = (self.last_solve_ts_ns == 0) or ((cur_ts_ns - self.last_solve_ts_ns) >= 350_000_000)
             solver_busy = self._solve_thread is not None and self._solve_thread.is_alive()
-            if (
-                not solver_busy
-                and len(self.raw_frames) >= min_pkts
+            normal_ready = (
+                len(self.raw_frames) >= min_pkts
                 and span_ns >= min_span
                 and bands_ok
                 and can_solve_wall
                 and can_solve_ts
-            ):
-                self.last_solve_t = now_s
-                self.last_solve_ts_ns = cur_ts_ns
+            )
+            fast_basic_ready = (
+                (not normal_ready)
+                and self.state == "PAGE_WATCH"
+                and len(self.raw_frames) >= 16
+                and span_ns >= 30_000_000
+                and len({int(x["rf_ch"]) for x in self.raw_frames[-64:]}) >= 7
+                and (
+                    self._last_fast_basic_ts_ns == 0
+                    or (cur_ts_ns - self._last_fast_basic_ts_ns) >= 60_000_000
+                )
+            )
+            if not solver_busy and (normal_ready or fast_basic_ready):
+                if normal_ready:
+                    self.last_solve_t = now_s
+                    self.last_solve_ts_ns = cur_ts_ns
+                else:
+                    self._last_fast_basic_ts_ns = cur_ts_ns
                 frames_snap = list(self.raw_frames)
                 uap_snap = dict(self.uap_by_lap)
                 tgt_lap = self.target_lap
                 focus_t = (self.focus_target or self.pair_only)
                 gen = self._solve_gen
+                basic_only_flag = bool(fast_basic_ready and not normal_ready)
                 if self.async_solve:
                     th = threading.Thread(
                         target=self._solve_worker,
-                        args=(frames_snap, uap_snap, tgt_lap, focus_t, gen, True),
+                        args=(frames_snap, uap_snap, tgt_lap, focus_t, gen, True, basic_only_flag),
                         daemon=True,
                     )
                     self._solve_thread = th
                     th.start()
                 else:
-                    cmd = self._solve_worker(frames_snap, uap_snap, tgt_lap, focus_t, gen, False)
+                    cmd = self._solve_worker(frames_snap, uap_snap, tgt_lap, focus_t, gen, False, basic_only_flag)
                     if cmd is not None:
                         cmds.append(cmd)
             return cmds
@@ -2029,6 +2084,21 @@ class ClassicHopTrackSession:
             clock_matches = (pkt_clk & 63) == hdec["clk6_1"]
             if clock_matches:
                 self.peer_clkn_map[self.target_lap] = (pkt_clk, ts_ns)
+            if self._pending_afh is not None:
+                p_inst, p_en, p_map = self._pending_afh
+                if ((pkt_clk - p_inst) & 0x07FFFFFF) < 0x04000000:
+                    self.lock["afh_en"] = p_en
+                    self.lock["afh_map"] = p_map
+                    self._pending_afh = None
+                    self._exact_afh_guard_until_clk = (p_inst + 1600) & 0x07FFFFFF
+                    self.hit_window.clear()
+                    self.post_miss_obs.clear()
+                    self._afh_obs_since_change.clear()
+                    self._next_afh_polish_n = 0
+                    self._silent_refine_fails = 0
+            if self._exact_afh_guard_until_clk is not None:
+                if ((pkt_clk - self._exact_afh_guard_until_clk) & 0x07FFFFFF) < 0x04000000:
+                    self._exact_afh_guard_until_clk = None
             exp_ch = bt_hop_connection(
                 ((uap & 0x0F) << 24) | self.target_lap,
                 pkt_clk,
@@ -2058,8 +2128,15 @@ class ClassicHopTrackSession:
                     self._observe_pair_lmp(dec, pkt_clk, slot_off, ts_ns)
                 afh_upd = parse_lmp_set_afh(dec)
                 if afh_upd is not None:
-                    self.lock["afh_en"] = afh_upd["afh_en"]
-                    self.lock["afh_map"] = afh_upd["afh_map"]
+                    inst = afh_upd["afh_instant"] & 0x07FFFFFF
+                    if ((pkt_clk - inst) & 0x07FFFFFF) < 0x04000000:
+                        self.lock["afh_en"] = afh_upd["afh_en"]
+                        self.lock["afh_map"] = afh_upd["afh_map"]
+                        self._pending_afh = None
+                        self._exact_afh_guard_until_clk = (pkt_clk + 1600) & 0x07FFFFFF
+                    else:
+                        self._pending_afh = (inst, afh_upd["afh_en"], afh_upd["afh_map"])
+                        self._exact_afh_guard_until_clk = (inst + 1600) & 0x07FFFFFF
                     self.hit_window.clear()
                     self.post_miss_obs.clear()
                     self._afh_obs_since_change.clear()
@@ -2075,8 +2152,10 @@ class ClassicHopTrackSession:
                 cmds.append(polish_cmd)
                 return cmds
             min_lock_age = 0.4 if self.wall_throttle else 0.0
+            afh_guarded = (self._pending_afh is not None) or (self._exact_afh_guard_until_clk is not None)
             if (
-                len(self.hit_window) >= 32
+                not afh_guarded
+                and len(self.hit_window) >= 32
                 and (sum(self.hit_window) / float(len(self.hit_window))) < 0.72
                 and len(self.post_miss_obs) >= 32
                 and (now_wall - self.lock_wall_t) >= min_lock_age

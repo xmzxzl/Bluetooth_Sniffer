@@ -4834,11 +4834,32 @@ def read_clock_log(path: Path):
     return history
 
 
-def apply_timestamp_dir(out_base: Path) -> Path:
-    """Place outputs inside a local `YYYYMMDD_HHMMSS` subfolder unless already inside one."""
-    if re.fullmatch(r"\d{8}_\d{6}", out_base.parent.name):
+def format_time_range_dir(
+    start_tm: time.struct_time,
+    end_tm: Optional[time.struct_time] = None,
+) -> str:
+    """Format local time-range folder name down to seconds (e.g. `20261224_170044-170215`)."""
+    s_date = time.strftime("%Y%m%d", start_tm)
+    s_hms = time.strftime("%H%M%S", start_tm)
+    if end_tm is None:
+        return f"{s_date}_{s_hms}"
+    e_date = time.strftime("%Y%m%d", end_tm)
+    e_hms = time.strftime("%H%M%S", end_tm)
+    if e_date == s_date:
+        return f"{s_date}_{s_hms}-{e_hms}"
+    return f"{s_date}_{s_hms}-{e_date}_{e_hms}"
+
+
+def apply_timestamp_dir(
+    out_base: Path,
+    start_tm: Optional[time.struct_time] = None,
+    end_tm: Optional[time.struct_time] = None,
+) -> Path:
+    """Place outputs inside a local timestamp/time-range subfolder unless already inside one."""
+    if re.fullmatch(r"\d{8}_\d{6}(-\d{6}|-\d{8}_\d{6})?", out_base.parent.name):
         return out_base
-    return out_base.parent / time.strftime("%Y%m%d_%H%M%S") / out_base.name
+    s_tm = start_tm if start_tm is not None else time.localtime()
+    return out_base.parent / format_time_range_dir(s_tm, end_tm) / out_base.name
 
 
 def main():
@@ -4872,6 +4893,7 @@ def main():
     )
     parser.add_argument("-v", "--verbose", action="store_true", help="Alias for --log-level all")
     args = parser.parse_args()
+    start_tm = time.localtime()
     log_level = "all" if args.verbose else args.log_level
     show_detail = log_level in ("detail", "all")
 
@@ -4924,7 +4946,7 @@ def main():
     if not out_base.is_absolute():
         out_base = SCRIPT_DIR / out_base
     if not args.no_timestamp:
-        out_base = apply_timestamp_dir(out_base)
+        out_base = apply_timestamp_dir(out_base, start_tm, time.localtime())
     out_base.parent.mkdir(parents=True, exist_ok=True)
 
     print("\n================ Stage 5 Classic Bluetooth BR/EDR 解码汇总 ================")

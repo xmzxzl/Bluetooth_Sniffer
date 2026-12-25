@@ -30,6 +30,7 @@ Usage Examples:
 
 import argparse
 import ctypes
+import re
 import socket
 import struct
 import sys
@@ -62,6 +63,7 @@ from bt_bredr_decoder import (
     write_ellisys_bredr_bttrp,
     write_wireshark_bredr_pcap,
 )
+from bt_air_link_scanner import analyze_air_links, format_air_links_report
 from bt_classic_hop_tracker import ClassicHopTrackSession, FULL_AFH_MAP, bt_hop_connection
 import numpy as np
 from analyze_ble_ila import BLE_ADV_AA, BLE_CRC_INIT, ble_crc24
@@ -254,6 +256,7 @@ class LiveStreamFramer:
         self.hop_session = hop_session
         self.pending_hop_cmds: List[str] = []
         self.br_count = 0
+        self.br_laps_seen: Dict[int, int] = {}
         self.ble_count = 0
         self.ble_1m_count = 0
         self.ble_2m_count = 0
@@ -268,7 +271,7 @@ class LiveStreamFramer:
         """Fast DM1-only LMP encryption setup monitor (`LMP_au_rand` + `LMP_start_encryption_req`)."""
         lap = fr["lap"] & 0xFFFFFF
         pay = fr.get("pay_bytes", b"")
-        if len(pay) < 24:
+        if len(pay) < 12:
             return
         uap = self.uap_map.get(lap)
         clk_lock = None
@@ -277,10 +280,11 @@ class LiveStreamFramer:
                 uap = self.hop_session.known_uap
             if self.hop_session.lock is not None:
                 lk = self.hop_session.lock
-                uap = lk["uap"]
-                if self.hop_session.state == "TRACKING":
-                    t0_eff = self.hop_session.effective_ts_anchor_ns(fr["ts_ns"])
-                    clk_lock = {lap: (lk["uap"], lk["clk27_1"] & 0x3F, t0_eff)}
+                if (lk.get("lap", lap) & 0xFFFFFF) == lap:
+                    uap = lk["uap"]
+                    if self.hop_session.state == "TRACKING":
+                        t0_eff = self.hop_session.effective_ts_anchor_ns(fr["ts_ns"])
+                        clk_lock = {lap: (lk["uap"], lk["clk27_1"] & 0x3F, t0_eff)}
         if uap is None:
             return
 
@@ -327,31 +331,58 @@ class LiveStreamFramer:
             lap,
             {
                 "au_ts": 0,
+                "au_first_ts": 0,
+                "au_set": set(),
                 "sres_ts": 0,
+                "sres_set": set(),
                 "start_ts": 0,
                 "au_hex": "",
                 "sres_hex": "",
                 "en_hex": "",
+                "sc_hint": False,
+                "enc_mode_req_ts": 0,
+                "enc_mode_acc_ts": 0,
                 "ready": False,
                 "ready_au_ts": 0,
                 "conn_count": 0,
             },
         )
-        if op == 11 and len(body) >= 17:
+        if op == 127 and len(body) >= 12 and body[1] in (3, 4) and body[2] == 2:
+            # LMP_features_req_ext / res_ext page 2: bit 3 (0x08) = Secure Connections (Controller)
+            if body[4] & 0x08:
+                st["sc_hint"] = True
+        elif op == 3 and len(body) >= 2 and body[1] == 15:
+            st["enc_mode_acc_ts"] = ts_ns
+        elif op == 11 and len(body) >= 17:
             hx = body[1:17].hex().upper()
-            if hx != st["au_hex"] or (ts_ns - st["au_ts"]) > 2_000_000_000:
+            if (ts_ns - st["au_ts"]) > 2_000_000_000:
+                st["au_set"] = set()
+                st["sres_set"] = set()
+                st["au_first_ts"] = ts_ns
+                st["sres_ts"] = 0
+                st["sres_hex"] = ""
+                st["enc_mode_req_ts"] = 0
+                st["enc_mode_acc_ts"] = 0
+                st["ready"] = False
+            if hx not in st["au_set"]:
+                st["au_set"].add(hx)
+                if len(st["au_set"]) >= 2:
+                    st["sc_hint"] = True
+                au_tag = f" [AU #{len(st['au_set'])}]" if (st["sc_hint"] or len(st["au_set"]) >= 2) else ""
                 print(
-                    f"[BR-LIVE] [1/3] LAP=0x{lap:06X} Ch{fr['rf_ch']:02d} | "
+                    f"[BR-LIVE] [1/3]{au_tag} LAP=0x{lap:06X} Ch{fr['rf_ch']:02d} | "
                     f"LMP_au_rand CAUGHT! AU_RAND={hx}"
                 )
                 st["au_ts"] = ts_ns
                 st["au_hex"] = hx
-                st["sres_ts"] = 0
-                st["sres_hex"] = ""
-                st["ready"] = False
         elif op == 12 and len(body) >= 5:
             hx = body[1:5].hex().upper()
-            if hx != st["sres_hex"] or (ts_ns - st["sres_ts"]) > 2_000_000_000:
+            if (ts_ns - st["sres_ts"]) > 2_000_000_000:
+                st["sres_set"] = set()
+            if hx not in st["sres_set"]:
+                st["sres_set"].add(hx)
+                if len(st["sres_set"]) >= 2:
+                    st["sc_hint"] = True
                 print(
                     f"[BR-LIVE] [2/3] LAP=0x{lap:06X} Ch{fr['rf_ch']:02d} | "
                     f"LMP_sres CAUGHT! SRES={hx}"
@@ -359,6 +390,7 @@ class LiveStreamFramer:
                 st["sres_ts"] = ts_ns
                 st["sres_hex"] = hx
         elif op == 15 and len(body) >= 2:
+            st["enc_mode_req_ts"] = ts_ns
             if self.show_detail:
                 print(
                     f"[BR-LIVE] LAP=0x{lap:06X} Ch{fr['rf_ch']:02d} | "
@@ -382,23 +414,36 @@ class LiveStreamFramer:
                 au_ok = st["au_ts"] > 0 and 0 <= (ts_ns - st["au_ts"]) <= 3_000_000_000
                 sres_ok = (
                     st["sres_ts"] > 0
-                    and st["sres_ts"] >= st["au_ts"]
+                    and st["sres_ts"] >= st["au_first_ts"]
                     and 0 <= (ts_ns - st["sres_ts"]) <= 3_000_000_000
                 )
-                if au_ok and sres_ok:
+                n_au = len(st["au_set"]) if au_ok else 0
+                sc_missing_au2 = bool(st["sc_hint"] and au_ok and n_au < 2)
+                enc_acc_missing = (
+                    st["enc_mode_req_ts"] > 0
+                    and 0 <= (ts_ns - st["enc_mode_req_ts"]) <= 3_000_000_000
+                    and not (st["enc_mode_acc_ts"] >= st["enc_mode_req_ts"] and (ts_ns - st["enc_mode_acc_ts"]) <= 3_000_000_000)
+                )
+                if au_ok and sres_ok and not sc_missing_au2:
                     st["conn_count"] += 1
+                    sc_tag = " [SC 2/2 AU_RAND]" if n_au >= 2 else ""
+                    acc_warn = " (WARN: missed LMP_accepted(enc_mode))" if enc_acc_missing else ""
                     print(
-                        f">>> [BR-LIVE] COMPLETE 3/3 HANDSHAKE #{st['conn_count']} CAUGHT (AU_RAND + SRES + START_ENC) "
-                        f"(LAP=0x{lap:06X})! READY FOR LINK KEY DECRYPTION -> Play audio now! <<<"
+                        f">>> [BR-LIVE] COMPLETE 3/3 HANDSHAKE #{st['conn_count']} CAUGHT (AU_RAND + SRES + START_ENC){sc_tag} "
+                        f"(LAP=0x{lap:06X})! READY FOR LINK KEY DECRYPTION -> Play audio now!{acc_warn} <<<"
                     )
                     st["ready"] = True
-                    st["ready_au_ts"] = st["au_ts"]
+                    st["ready_au_ts"] = st["au_first_ts"]
                 else:
                     missing = []
                     if not au_ok:
                         missing.append("LMP_au_rand")
+                    elif sc_missing_au2:
+                        missing.append("2nd LMP_au_rand (SC 1/2)")
                     if not sres_ok:
                         missing.append("LMP_sres")
+                    if enc_acc_missing:
+                        missing.append("LMP_accepted(enc_mode)")
                     print(
                         f"[BR-LIVE][WARN] Handshake INCOMPLETE (LAP=0x{lap:06X}, "
                         f"missing: {', '.join(missing)}) — toggle Disconnect/Reconnect once more!"
@@ -504,6 +549,9 @@ class LiveStreamFramer:
                     self.bin_writer.write(self.buf[pos : pos + step_bytes])
                 if is_br_id_hdr or actual_pay_len >= 8:
                     self.br_count += 1
+                    br_lap = id_val & 0xFFFFFF
+                    if br_lap not in (BT_GIAC_LAP, BT_LIAC_LAP):
+                        self.br_laps_seen[br_lap] = self.br_laps_seen.get(br_lap, 0) + 1
                     br_phy = (ver_flags >> 8) & 0x0F
                     if br_phy == 5:
                         self.saw_iq = True
@@ -612,6 +660,48 @@ class RotatingBinWriter:
             self._fp = None
 
 
+class MemoryBinWriter:
+    """In-memory raw DMA stream buffer for --scan-links (avoids creating files on disk)."""
+
+    def __init__(self, max_bytes: int = 128 * 1024 * 1024):
+        self.max_bytes = max_bytes
+        self.buf = bytearray()
+        self.total_bytes = 0
+        self.part_paths: List[Path] = []
+        self._decode_ranges: List[Tuple[int, int]] = []
+        self._range_start: Optional[int] = 0
+
+    def mark_gap(self, partial_bytes: int) -> None:
+        end = self.total_bytes - partial_bytes
+        if self._range_start is not None and end > self._range_start:
+            self._decode_ranges.append((self._range_start, end))
+        self._range_start = None
+
+    def resume_at(self, offset: int) -> None:
+        self._range_start = offset
+
+    def write(self, data: bytes) -> None:
+        if not data:
+            return
+        if len(self.buf) < self.max_bytes:
+            take = min(len(data), self.max_bytes - len(self.buf))
+            self.buf.extend(data[:take])
+        self.total_bytes += len(data)
+
+    def read_for_decode(self) -> bytes:
+        raw = bytes(self.buf)
+        if not self._decode_ranges and self._range_start == 0:
+            return raw
+        ranges = list(self._decode_ranges)
+        if self._range_start is not None and self._range_start < len(raw):
+            ranges.append((self._range_start, len(raw)))
+        view = memoryview(raw)
+        return b"".join(view[start:end] for start, end in ranges if start < end <= len(raw))
+
+    def close(self) -> None:
+        pass
+
+
 def send_board_cmd(sock: socket.socket, target: Tuple[str, int], cmd: str) -> None:
     sock.sendto(cmd.encode("ascii"), target)
 
@@ -620,12 +710,23 @@ def run_receiver(args: argparse.Namespace) -> int:
     log_level = "all" if getattr(args, "verbose", False) else getattr(args, "log_level", "key")
     show_detail = log_level in ("detail", "all")
     show_packets = log_level == "all"
-    out_base = Path(args.out_prefix)
-    if not out_base.is_absolute():
-        out_base = SCRIPT_DIR / out_base
-    if not getattr(args, "no_timestamp", False):
-        out_base = apply_timestamp_dir(out_base)
-    out_base.parent.mkdir(parents=True, exist_ok=True)
+    scan_links = bool(getattr(args, "scan_links", False))
+    dur_arg = getattr(args, "duration", None)
+    eff_duration = (15.0 if scan_links else 0.0) if dur_arg is None else float(dur_arg)
+    out_prefix_arg = getattr(args, "out_prefix", None)
+    save_to_disk = (not scan_links) or (out_prefix_arg is not None)
+    raw_out_base = Path(out_prefix_arg if out_prefix_arg is not None else "sim_data/live_capture")
+    if not raw_out_base.is_absolute():
+        raw_out_base = SCRIPT_DIR / raw_out_base
+    capture_start_tm = time.localtime()
+    ts_dir_managed = (
+        save_to_disk
+        and not getattr(args, "no_timestamp", False)
+        and not re.fullmatch(r"\d{8}_\d{6}(-\d{6}|-\d{8}_\d{6})?", raw_out_base.parent.name)
+    )
+    out_base = apply_timestamp_dir(raw_out_base, capture_start_tm) if ts_dir_managed else raw_out_base
+    if save_to_disk:
+        out_base.parent.mkdir(parents=True, exist_ok=True)
     uap_extra, master_nap_by_lap, esco_len_by_lt, slave_addr = parse_cli_args_helpers(
         getattr(args, "master_addr", []),
         getattr(args, "slave_addr", None),
@@ -723,10 +824,13 @@ def run_receiver(args: argparse.Namespace) -> int:
         ble_aa_cmds.append(f"BLE AA {b_slot} {b_aa:08X} {b_ci:06X}")
 
     is_classic_session = br_only or (track_lap_arg is not None) or (pair_addrs_tuple is not None) or (args.br_en == 1 and not ble_only)
-    if is_classic_session:
+    scan_dual_mode = scan_links and (not ble_only) and (not br_only)
+    if is_classic_session and not scan_dual_mode:
         pending_cmds.extend(["BLE HOP OFF", "BLE TRACK OFF"])
         if show_detail:
             print("[BR-RX] Classic BR/EDR hot-switch guard: sending BLE HOP OFF + BLE TRACK OFF + restoring BR mode")
+    elif scan_dual_mode:
+        pending_cmds.append("BLE HOP OFF")
 
     hop_session: Optional[ClassicHopTrackSession] = None
     keep_bg = bool(getattr(args, "keep_background", False)) or (pair_addrs_tuple is not None and not pair_only)
@@ -734,12 +838,18 @@ def run_receiver(args: argparse.Namespace) -> int:
 
     # Queue MODE before HOP SWEEP / LAP / HOP PAGE so PS preserves EDR-Phase / Pair scope during SWEEP & RESCAN
     req_edr_mode = getattr(args, "edr_mode", None)
-    eff_init_ble = 1 if ble_only else 0
+    eff_init_ble = 1 if (ble_only or scan_dual_mode) else 0
     eff_init_br = 0 if ble_only else 1
     eff_init_edr = 0
     eff_init_prom = 0 if (ble_only or pair_only) else 1
 
-    if req_edr_mode is not None or args.edr_phase is not None or args.ble_en is not None or args.br_en is not None or pair_addrs_tuple is not None:
+    if scan_links and req_edr_mode is None and args.edr_phase is None and args.ble_en is None and args.br_en is None and pair_addrs_tuple is None:
+        ble_en = 0 if br_only else 1
+        br_en = 0 if ble_only else 1
+        prom_en = 0 if ble_only else 1
+        eff_init_ble, eff_init_br, eff_init_edr, eff_init_prom = ble_en, br_en, 0, prom_en
+        pending_cmds.append(f"MODE {ble_en} {br_en} 0 {args.max_err} {prom_en}")
+    elif req_edr_mode is not None or args.edr_phase is not None or args.ble_en is not None or args.br_en is not None or pair_addrs_tuple is not None:
         ble_en = (
             args.ble_en
             if args.ble_en is not None
@@ -812,6 +922,9 @@ def run_receiver(args: argparse.Namespace) -> int:
             pending_cmds.append(f"HOP SWEEP {hop_sweep_ms}")
     elif hop_prof >= 0:
         pending_cmds.append(f"HOP PROF {hop_prof}")
+    elif scan_links and not ble_only:
+        if hop_sweep_ms > 0:
+            pending_cmds.append(f"HOP SWEEP {hop_sweep_ms}")
     elif ble_only:
         if ble_no_hop:
             pending_cmds.append("HOP PROF 0")
@@ -822,13 +935,14 @@ def run_receiver(args: argparse.Namespace) -> int:
         lap_val = int(args.lap, 0) & 0xFFFFFF
         pending_cmds.append(f"LAP 2 {lap_val:06X}")
 
-    if ble_only or ble_mac is not None:
+    if ble_only or ble_mac is not None or scan_dual_mode:
         if ble_mac:
             pending_cmds.append(f"BLE TRACK ON {ble_mac.strip()}")
             print(f"[BLE-RX] Closed-loop CONNECT_IND tracker armed for MAC={ble_mac.strip()}")
         else:
             pending_cmds.append("BLE TRACK ON")
-            print("[BLE-RX] Closed-loop CONNECT_IND tracker armed for ALL BLE devices (Slots 1..7)")
+            if not scan_links or show_detail:
+                print("[BLE-RX] Closed-loop CONNECT_IND tracker armed for ALL BLE devices (Slots 1..7)")
     pending_cmds.extend(ble_aa_cmds)
     if args.thresh is not None:
         pending_cmds.append(f"THRESH {args.thresh}")
@@ -836,7 +950,10 @@ def run_receiver(args: argparse.Namespace) -> int:
     # Send initial HELLO (board locks onto our exact local_port!)
     send_board_cmd(sock, target, "HELLO")
 
-    bin_writer = RotatingBinWriter(out_base, split_mb=split_mb, split_bytes_override=int(getattr(args, "_split_bytes_override", 0) or 0))
+    if save_to_disk:
+        bin_writer = RotatingBinWriter(out_base, split_mb=split_mb, split_bytes_override=int(getattr(args, "_split_bytes_override", 0) or 0))
+    else:
+        bin_writer = MemoryBinWriter()
     framer = LiveStreamFramer(uap_map, pipe=pipe, hop_session=hop_session, pair_laps=pair_laps, bin_writer=bin_writer, show_detail=show_detail)
     reorder = BtudReorderBuffer(lambda data, gap: framer.feed(data, verbose=show_packets, gap=gap))
     sock.settimeout(reorder.timeout)
@@ -878,11 +995,16 @@ def run_receiver(args: argparse.Namespace) -> int:
                     "monitoring Paging/Inquiry channels on BOTH peer MACs! <<<"
                 )
 
-    print("[UDP-RX] Listening for Gigabit Ethernet 'BTUD' stream... (Press Ctrl+C to stop & export)")
+    if scan_links:
+        mode_desc = "BLE-only" if ble_only else ("Classic BR (79ch sweep)" if br_only else f"Classic BR (79ch sweep {hop_sweep_ms}ms) + BLE")
+        dur_desc = f"{eff_duration:.0f}s" if eff_duration > 0 else "Ctrl+C停止"
+        print(f"[SCAN-LINKS] 开始空口链路扫描 ({mode_desc}, 时长={dur_desc}) — 提示: 目标设备断开重连或开配对可暴露双方完整48-bit MAC与设备名")
+    else:
+        print("[UDP-RX] Listening for Gigabit Ethernet 'BTUD' stream... (Press Ctrl+C to stop & export)")
     try:
         while True:
             now = time.monotonic()
-            if args.duration > 0 and (now - t_start) >= args.duration:
+            if eff_duration > 0 and (now - t_start) >= eff_duration:
                 break
 
             reorder.flush(now)
@@ -1031,8 +1153,15 @@ def run_receiver(args: argparse.Namespace) -> int:
                 t_last_hop_stat = now
 
             if (now - t_last_stat) >= 2.0:
-                if show_detail:
-                    dt = max(now - t_start, 1e-3)
+                dt = max(now - t_start, 1e-3)
+                if scan_links and not show_detail:
+                    dur_s = f"/{eff_duration:.0f}s" if eff_duration > 0 else ""
+                    print(
+                        f"[SCAN-LINKS] t={dt:4.1f}s{dur_s} | Classic BR={framer.br_count} "
+                        f"(活跃LAP={len(framer.br_laps_seen)}) | BLE={framer.ble_count} "
+                        f"(活跃连接={len(framer.ble_conns_seen)})"
+                    )
+                elif show_detail:
                     kbps = (bin_writer.total_bytes / 1024.0) / dt
                     mode_s = "EDR-IQ" if framer.saw_iq else ("EDR-Phase" if (flags & 1) else "BR-Bits")
                     print(
@@ -1044,19 +1173,22 @@ def run_receiver(args: argparse.Namespace) -> int:
                     )
                 t_last_stat = now
     except KeyboardInterrupt:
-        print("\n[UDP-RX] Ctrl+C received — stopping capture and exporting files...")
+        if scan_links:
+            print("\n[SCAN-LINKS] Ctrl+C received — analyzing captured links...")
+        else:
+            print("\n[UDP-RX] Ctrl+C received — stopping capture and exporting files...")
     finally:
         if snf8_ble_hop_active:
             try:
                 send_board_cmd(sock, target, "BLE HOP OFF")
             except OSError:
                 pass
-        if ble_only or ble_mac is not None:
+        if ble_only or ble_mac is not None or scan_dual_mode:
             try:
                 send_board_cmd(sock, target, "BLE TRACK OFF")
             except OSError:
                 pass
-        if hop_session is not None or hop_prof >= 0 or ble_only:
+        if hop_session is not None or hop_prof >= 0 or ble_only or (scan_links and not ble_only):
             try:
                 send_board_cmd(sock, target, "HOP STOP")
             except OSError:
@@ -1083,16 +1215,38 @@ def run_receiver(args: argparse.Namespace) -> int:
 
     udp_stats = f"UDP pkts={reorder.delivered}, lost={reorder.lost}, dup/late={reorder.duplicate_or_late}"
     if bin_writer.total_bytes == 0:
+        if ts_dir_managed and out_base.parent.exists():
+            try:
+                if not any(out_base.parent.iterdir()):
+                    out_base.parent.rmdir()
+            except OSError:
+                pass
         reason = "No complete target PFBR frames" if pair_only else "No DMA stream bytes received"
         print(f"[UDP-RX] {reason} ({udp_stats}).")
         return 1
 
-    parts_desc = (
-        f"{len(bin_writer.part_paths)} parts ({bin_writer.part_paths[0].name} .. {bin_writer.part_paths[-1].name})"
-        if len(bin_writer.part_paths) > 1
-        else str(bin_writer.part_paths[0])
-    )
-    print(f"\n[UDP-RX] Saved raw stream ({bin_writer.total_bytes} bytes, {udp_stats}) -> {parts_desc}")
+    if ts_dir_managed:
+        capture_end_tm = time.localtime()
+        final_base = apply_timestamp_dir(raw_out_base, capture_start_tm, capture_end_tm)
+        if final_base.parent != out_base.parent and out_base.parent.exists():
+            target_dir = final_base.parent
+            if target_dir.exists():
+                idx_dup = 1
+                while (target_dir.parent / f"{target_dir.name}_{idx_dup}").exists():
+                    idx_dup += 1
+                target_dir = target_dir.parent / f"{target_dir.name}_{idx_dup}"
+                final_base = target_dir / raw_out_base.name
+            out_base.parent.rename(target_dir)
+            bin_writer.part_paths = [target_dir / p.name for p in bin_writer.part_paths]
+            out_base = final_base
+
+    if save_to_disk:
+        parts_desc = (
+            f"{len(bin_writer.part_paths)} parts ({bin_writer.part_paths[0].name} .. {bin_writer.part_paths[-1].name})"
+            if len(bin_writer.part_paths) > 1
+            else str(bin_writer.part_paths[0])
+        )
+        print(f"\n[UDP-RX] Saved raw stream ({bin_writer.total_bytes} bytes, {udp_stats}) -> {parts_desc}")
     if bin_writer.total_bytes > AUTO_DECODE_LIMIT:
         print(
             "[UDP-RX] Capture exceeds 512 MB; skipping automatic in-memory offline export. "
@@ -1100,6 +1254,12 @@ def run_receiver(args: argparse.Namespace) -> int:
         )
         return 0
     raw_bytes = bin_writer.read_for_decode()
+
+    if scan_links:
+        br_pkts, ble_raw = parse_dualmode_stream(raw_bytes, uap_by_lap=uap_map, verbose=show_detail)
+        rep = analyze_air_links(br_pkts, ble_raw)
+        print(format_air_links_report(rep))
+        return 0
 
     # Pass live CLK[27:0] lock from HopTrackSession if acquired (both single target & peer CLKN map)
     clk27_by_lap: Dict[int, Tuple[int, int, int]] = {}
@@ -1829,8 +1989,9 @@ def main():
     parser.add_argument("--bind-ip", type=str, default="0.0.0.0", help="Local PC NIC IP to bind (e.g. 192.168.1.100 to bypass VPN/Mihomo TUN)")
     parser.add_argument("--board-port", type=int, default=5000, help="Board UDP port (default 5000)")
     parser.add_argument("--local-port", type=int, default=5000, help="Local PC UDP bind port (default 5000)")
-    parser.add_argument("--duration", type=float, default=0.0, help="Capture duration in seconds (0 = until Ctrl+C)")
-    parser.add_argument("--out-prefix", type=str, default="sim_data/live_capture", help="Output file prefix")
+    parser.add_argument("--duration", type=float, default=None, help="Capture duration in seconds (default 0=until Ctrl+C; 15s for --scan-links)")
+    parser.add_argument("--out-prefix", type=str, default=None, help="Output file prefix (default sim_data/live_capture; omitted in --scan-links skips saving files)")
+    parser.add_argument("--scan-links", action="store_true", help="Blind over-the-air scan (Classic BR + BLE): list active links, both sides' MACs & device names")
     parser.add_argument("--no-timestamp", action="store_true", help="Do not place outputs into a YYYYMMDD_HHMMSS timestamp subfolder")
     parser.add_argument("--lap", type=str, default=None, help="Hot-load Classic target LAP into Slot 2 (e.g. 0x375FCA)")
     parser.add_argument("--track-lap", type=str, default=None, help="Enable single-board 79-ch tracker for target LAP (6 hex digits) or AUTO")

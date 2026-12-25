@@ -215,6 +215,48 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(len(self.feed(frame(A, 44, fhs=good))), 1)
         self.assertEqual(self.s.clock_history[B], [(UB, NEW, T0 + 44 * BT_SLOT_NS)])
 
+    def test_pending_lmp_set_afh_waits_for_instant_and_guards_blind_refine(self):
+        # LMP_set_AFH scheduled 200 slots ahead must keep Basic-79 active until instant,
+        # never miscount Basic-79 packets as misses, and switch cleanly at instant.
+        inst = (OLD + 200) & CLK27_MASK
+        afh_map = (1 << 50) - 1  # 50-ch AFH map
+        map_bytes = bytes((afh_map >> (8 * i)) & 0xFF for i in range(10))
+        lmp_body = bytes([(60 << 1) | 0]) + struct.pack("<I", inst) + bytes([1]) + map_bytes
+        cmds = self.feed(frame(A, 2, lmp=lmp_body))
+        self.assertEqual(len(cmds), 1)
+        self.assertTrue(cmds[0].startswith("HOP AFH 1 ") and cmds[0].endswith(f" {inst:07X}"))
+        self.assertFalse(self.s.lock["afh_en"])
+        self.assertIsNotNone(self.s._pending_afh)
+        # 40 Basic-79 frames before instant must stay 100% hits and emit zero blind AFH overwrites
+        for k in range(4, 164, 4):
+            self.assertEqual(self.feed(frame(A, k)), [])
+        self.assertFalse(self.s.lock["afh_en"])
+        # Crossing afh_instant activates the exact AFH map
+        self.assertEqual(self.feed(frame(A, 200)), [])
+        self.assertTrue(self.s.lock["afh_en"])
+        self.assertEqual(self.s.lock["afh_map"], afh_map)
+        self.assertIsNone(self.s._pending_afh)
+
+    def test_page_watch_fast_basic79_locks_short_handshake_without_fhs(self):
+        # Fresh connection on B with missed FHS: Basic-79 packets in ~250 ms on a single band
+        # must lock cleanly in PAGE_WATCH without waiting 1.2 s for dual-band sweep.
+        s = ClassicHopTrackSession(
+            None, pair_addrs=((0x1122 << 32) | (UA << 24) | A, (0x3344 << 32) | (UB << 24) | B),
+            pair_only=True, wall_throttle=False, async_solve=False, verbose=False,
+        )
+        self.assertEqual(s.state, "PAGE_WATCH")
+        locked = []
+        for k in range(0, 520, 2):
+            fr = frame(B, k)
+            # Only feed low-band channels (simulating stuck on Profile 0, where normal_ready never fires)
+            if fr["rf_ch"] <= 41:
+                locked.extend(s.feed_pfbr_frame(fr))
+                if s.state == "TRACKING":
+                    break
+        self.assertEqual(s.state, "TRACKING")
+        self.assertEqual(s.lock["method"], "BASIC79")
+        self.assertTrue(any(c.startswith(f"HOP TRACK {B:06X} ") for c in locked))
+
 
 if __name__ == "__main__":
     unittest.main()
