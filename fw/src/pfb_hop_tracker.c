@@ -1110,3 +1110,55 @@ int32_t pfb_hop_get_rx_fir(uint8_t *en)
     return 0;
 #endif
 }
+
+int32_t pfb_hop_set_rx_gain(uint8_t mode, int32_t gain_db, uint8_t set_gain_db)
+{
+    if (mode > 2U) {
+        return -2;
+    }
+#if !defined(PFB_HOP_HOST_TEST) && !defined(PFB_ETH_HOST_TEST)
+    if (!s_hop.phy) {
+        return -1;
+    }
+    int32_t rc = ad9361_set_rx_gain_control_mode(s_hop.phy, 0U, mode);
+    if (rc != 0) {
+        return rc;
+    }
+    if (mode == 0U && set_gain_db) {
+        if (gain_db < 0) {
+            gain_db = 0;
+        } else if (gain_db > 71) {
+            gain_db = 71;
+        }
+        rc = ad9361_set_rx_rf_gain(s_hop.phy, 0U, gain_db);
+    }
+    return rc;
+#else
+    (void)gain_db;
+    (void)set_gain_db;
+    return 0;
+#endif
+}
+
+int32_t pfb_hop_get_rx_gain(uint8_t *mode, int32_t *gain_db)
+{
+    if (!mode || !gain_db) {
+        return -1;
+    }
+#if !defined(PFB_HOP_HOST_TEST) && !defined(PFB_ETH_HOST_TEST)
+    if (!s_hop.phy) {
+        *mode = 0U;
+        *gain_db = 0;
+        return -1;
+    }
+    int32_t rc = ad9361_get_rx_gain_control_mode(s_hop.phy, 0U, mode);
+    if (rc != 0) {
+        return rc;
+    }
+    return ad9361_get_rx_rf_gain(s_hop.phy, 0U, gain_db);
+#else
+    *mode = 0U;
+    *gain_db = 50;
+    return 0;
+#endif
+}

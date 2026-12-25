@@ -2292,6 +2292,15 @@ def write_ellisys_bredr_bttrp(
                 else:
                     boot_entries = [e for e in boot_entries if not ((e[0] & 0xFFFFFF) == sl_lap_chk and e[1] == 7)]
         boot_entries.sort(key=lambda x: first_pkt_by_lap[x[0]]["ts_ns"])
+        if slave_addr is not None and (slave_addr[0] & 0xFFFF) != 0 and len(boot_entries) > 1:
+            uniq_boot_laps = {e[0] & 0xFFFFFF for e in boot_entries}
+            sl_lap_chk = slave_addr[2] & 0xFFFFFF
+            if len(uniq_boot_laps) == 1 and next(iter(uniq_boot_laps)) != sl_lap_chk:
+                # Single Central reconnecting with incrementing LT_ADDRs (e.g. iPhone LT=4->5->6):
+                # keep one entry so Multi-Reconnect Role-Switch Bootstrap handles every reconnect LT_ADDR.
+                only_lap = boot_entries[0][0]
+                first_lt = (first_pkt_by_lap[only_lap]["hdr18"] & 7) or boot_entries[0][1]
+                boot_entries = [(only_lap, first_lt)]
 
     # Placeholder peripheral used only when the capture has no supplied slave address.
     if slave_addr is not None:

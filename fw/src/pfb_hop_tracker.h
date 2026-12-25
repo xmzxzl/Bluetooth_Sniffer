@@ -116,4 +116,8 @@ void    pfb_hop_format_page_stat(char *out, uint32_t cap);
 int32_t pfb_hop_set_rx_fir(uint8_t en);
 int32_t pfb_hop_get_rx_fir(uint8_t *en);
 
+/* AD9361 RX gain control runtime toggle/query (0=MGC, 1=Fast-Attack AGC, 2=Slow-Attack AGC) */
+int32_t pfb_hop_set_rx_gain(uint8_t mode, int32_t gain_db, uint8_t set_gain_db);
+int32_t pfb_hop_get_rx_gain(uint8_t *mode, int32_t *gain_db);
+
 #endif /* PFB_HOP_TRACKER_H_ */

@@ -257,6 +257,26 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(s.lock["method"], "BASIC79")
         self.assertTrue(any(c.startswith(f"HOP TRACK {B:06X} ") for c in locked))
 
+    def test_role_switch_fhs_fallback_locks_without_switch_req_and_lt7(self):
+        # Case 1: In TRACKING on A, LMP_switch_req was missed, then Role-Switch FHS for B
+        # (with Apple-style LT_ADDR=7) arrives followed by a confirmed Basic-79 packet on B.
+        fhs_b_lt7 = build_fhs_rawdata(B, UB, UA, 7, (NEW + SW) >> 1, master_nap=0x3344, hdr_lt_addr=1)
+        self.assertEqual(self.feed(frame(A, SW, fhs=fhs_b_lt7)), [])  # waits for confirmed B packet
+        cmds = self.feed(frame(B, SW + 20, lt=7))
+        self.assertEqual(len(cmds), 1)
+        self.assertTrue(cmds[0].startswith(f"HOP TRACK {B:06X} "))
+        self.assertEqual(self.s.lock["method"], "RSWITCH")
+
+        # Case 2: In PAGE_WATCH (prior Page FHS missed), Role-Switch FHS for A arrives
+        # followed by a confirmed Basic-79 packet on A -> locks A immediately.
+        self.s._trigger_rescan()
+        self.assertEqual(self.s.state, "PAGE_WATCH")
+        fhs_a = build_fhs_rawdata(A, UA, UB, 2, ((OLD + 100) & CLK27_MASK) >> 1, master_nap=0x1122, hdr_lt_addr=1)
+        self.assertEqual(self.feed(frame(B, 100, fhs=fhs_a)), [])
+        cmds2 = self.feed(frame(A, 120, lt=2))
+        self.assertEqual(len(cmds2), 1)
+        self.assertTrue(cmds2[0].startswith(f"HOP TRACK {A:06X} "))
+
 
 if __name__ == "__main__":
     unittest.main()

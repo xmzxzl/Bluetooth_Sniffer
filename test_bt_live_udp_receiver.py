@@ -114,10 +114,11 @@ class CaptureTests(unittest.TestCase):
         options.setdefault("no_timestamp", True)
         options.setdefault("out_prefix", str(self.base))
         options.setdefault("duration", 0)
+        options.setdefault("thresh", None)
         args = argparse.Namespace(
             board_ip="127.0.0.1", board_port=5000, local_port=0,
             lap=None, lap_uap=[], max_err=4,
-            ble_en=None, br_en=None, edr_phase=None, thresh=None, wireshark_pipe=False,
+            ble_en=None, br_en=None, edr_phase=None, wireshark_pipe=False,
             verbose=False, send_stop=False, **options,
         )
         sock = Mock()
@@ -403,19 +404,47 @@ class CaptureTests(unittest.TestCase):
         self.assertIn("Mi Band 9", txt)
 
     def test_scan_links_live_loopback_no_files_created(self):
-        with patch.object(rx, "parse_dualmode_stream", return_value=([], b"")):
-            cmds, log = self.capture(
-                [datagram(1, frame(A, 1))],
-                scan_links=True,
-                out_prefix=None,
-                duration=0.35,
-            )
+        from analyze_ble_ila import BLE_ADV_AA, BLE_CRC_INIT
+        from ble_sniffer_stage3_host import build_pfbs_frame
+
+        adv_addr = bytes([0x66, 0x55, 0x44, 0x33, 0x22, 0x11])
+        ble_name = b"LiveTag"
+        ad_payload = adv_addr + bytes([1 + len(ble_name), 0x09]) + ble_name
+        adv_pdu = bytes([0x00, len(ad_payload)]) + ad_payload
+        pfbs_bytes = build_pfbs_frame(1, 0, 37, 1_100_000_000, BLE_ADV_AA, adv_pdu, BLE_CRC_INIT)
+
+        pkts = [datagram(0, pfbs_bytes)] + [datagram(i, b"") for i in range(1, 65)]
+        cmds, log = self.capture(
+            pkts,
+            scan_links=True,
+            out_prefix=None,
+            duration=0.35,
+        )
         self.assertIn("MODE 1 1 0 4 1", cmds)
         self.assertIn("HOP SWEEP 200", cmds)
         self.assertIn("BLE TRACK ON", cmds)
         self.assertIn("HOP STOP", cmds)
+        # Non-scrolling default log mode prints 1 concise discovery line live + clean final summary
+        self.assertIn("[BLE 具名广播]", log)
+        self.assertIn("LiveTag", log)
         self.assertIn("空口活跃链路扫描结果", log)
         self.assertEqual(list(self.base.parent.glob("*")), [])
+
+    def test_rx_gain_and_thresh_cli_commands(self):
+        with patch.object(rx, "parse_dualmode_stream", return_value=([], b"")):
+            cmds, _ = self.capture(
+                [datagram(0, frame(A, 1))],
+                rx_gain_mode="mgc",
+                rx_gain_db=52,
+                thresh=180,
+            )
+            cmds_fast, _ = self.capture(
+                [datagram(0, frame(A, 1))],
+                rx_gain_mode="fast",
+            )
+        self.assertIn("THRESH 180", cmds)
+        self.assertIn("GAIN 0 52", cmds)
+        self.assertIn("GAIN 1", cmds_fast)
 
 
 if __name__ == "__main__":

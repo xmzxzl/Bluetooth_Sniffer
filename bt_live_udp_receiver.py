@@ -31,6 +31,7 @@ Usage Examples:
 import argparse
 import ctypes
 import re
+import shutil
 import socket
 import struct
 import sys
@@ -63,7 +64,7 @@ from bt_bredr_decoder import (
     write_ellisys_bredr_bttrp,
     write_wireshark_bredr_pcap,
 )
-from bt_air_link_scanner import analyze_air_links, format_air_links_report
+from bt_air_link_scanner import LiveAirLinkTracker, analyze_air_links, enable_windows_ansi, format_air_links_report
 from bt_classic_hop_tracker import ClassicHopTrackSession, FULL_AFH_MAP, bt_hop_connection
 import numpy as np
 from analyze_ble_ila import BLE_ADV_AA, BLE_CRC_INIT, ble_crc24
@@ -245,11 +246,13 @@ class LiveStreamFramer:
         pair_laps: Optional[set] = None,
         bin_writer: Optional["RotatingBinWriter"] = None,
         show_detail: bool = True,
+        live_scanner: Optional[LiveAirLinkTracker] = None,
     ):
         self.buf = bytearray()
         self.pair_laps = pair_laps
         self.bin_writer = bin_writer
         self.show_detail = bool(show_detail)
+        self.live_scanner = live_scanner
         self.resync = False
         self.uap_map = dict(uap_map)
         self.pipe = pipe
@@ -508,6 +511,9 @@ class LiveStreamFramer:
                     self.ble_2m_count += 1
                 else:
                     self.ble_1m_count += 1
+                if self.live_scanner is not None and actual_pay_len >= 5:
+                    ble_pay = bytes(self.buf[pos + 32 : pos + 32 + actual_pay_len])
+                    self.live_scanner.feed_pfbs(id_val, ble_pay[:-3], ble_pay[-3:], rssi_raw, ts_ns)
                 if id_val != BLE_ADV_AA:
                     self.ble_data_count += 1
                 elif actual_pay_len >= 39:
@@ -535,7 +541,7 @@ class LiveStreamFramer:
                             "init_a": init_a,
                             "adv_a": adv_a,
                         }
-                        if is_new or verbose:
+                        if (is_new or verbose) and self.live_scanner is None:
                             print(
                                 f"[BLE-LIVE] CONNECT_IND Ch{ble_ch:02d} | {init_a} -> {adv_a} | "
                                 f"AA=0x{conn_aa:08X} CRCInit=0x{crc_init:06X} | "
@@ -567,11 +573,14 @@ class LiveStreamFramer:
                         "seq": seq_num,
                         "pay_bytes": b"" if is_br_id_hdr else bytes(self.buf[pos + 32 : pos + 32 + actual_pay_len]),
                     }
+                    if self.live_scanner is not None:
+                        self.live_scanner.feed_pfbr(fr)
                     if self.hop_session is not None:
                         hcmds = self.hop_session.feed_pfbr_frame(fr)
                         if hcmds:
                             self.pending_hop_cmds.extend(hcmds)
-                    self._check_live_lmp_handshake(fr)
+                    if self.live_scanner is None:
+                        self._check_live_lmp_handshake(fr)
                     if self.pipe is not None or verbose:
                         dec = decode_pfbr_frame(fr, self.uap_map)
                         checks = bt_bredr_decoder.br_check_stats([dec])
@@ -712,7 +721,7 @@ def run_receiver(args: argparse.Namespace) -> int:
     show_packets = log_level == "all"
     scan_links = bool(getattr(args, "scan_links", False))
     dur_arg = getattr(args, "duration", None)
-    eff_duration = (15.0 if scan_links else 0.0) if dur_arg is None else float(dur_arg)
+    eff_duration = 0.0 if dur_arg is None else float(dur_arg)
     out_prefix_arg = getattr(args, "out_prefix", None)
     save_to_disk = (not scan_links) or (out_prefix_arg is not None)
     raw_out_base = Path(out_prefix_arg if out_prefix_arg is not None else "sim_data/live_capture")
@@ -946,6 +955,15 @@ def run_receiver(args: argparse.Namespace) -> int:
     pending_cmds.extend(ble_aa_cmds)
     if args.thresh is not None:
         pending_cmds.append(f"THRESH {args.thresh}")
+    rx_gain_mode_arg = getattr(args, "rx_gain_mode", None)
+    rx_gain_db_arg = getattr(args, "rx_gain_db", None)
+    if rx_gain_mode_arg is not None or rx_gain_db_arg is not None:
+        g_map = {"mgc": 0, "0": 0, "fast": 1, "1": 1, "slow": 2, "2": 2}
+        gm_val = g_map[str(rx_gain_mode_arg).strip().lower()] if rx_gain_mode_arg is not None else 0
+        if rx_gain_db_arg is not None and gm_val == 0:
+            pending_cmds.append(f"GAIN 0 {int(rx_gain_db_arg)}")
+        else:
+            pending_cmds.append(f"GAIN {gm_val}")
 
     # Send initial HELLO (board locks onto our exact local_port!)
     send_board_cmd(sock, target, "HELLO")
@@ -954,7 +972,16 @@ def run_receiver(args: argparse.Namespace) -> int:
         bin_writer = RotatingBinWriter(out_base, split_mb=split_mb, split_bytes_override=int(getattr(args, "_split_bytes_override", 0) or 0))
     else:
         bin_writer = MemoryBinWriter()
-    framer = LiveStreamFramer(uap_map, pipe=pipe, hop_session=hop_session, pair_laps=pair_laps, bin_writer=bin_writer, show_detail=show_detail)
+    live_scanner: Optional[LiveAirLinkTracker] = LiveAirLinkTracker(uap_map) if scan_links else None
+    framer = LiveStreamFramer(
+        uap_map,
+        pipe=pipe,
+        hop_session=hop_session,
+        pair_laps=pair_laps,
+        bin_writer=bin_writer,
+        show_detail=show_detail,
+        live_scanner=live_scanner,
+    )
     reorder = BtudReorderBuffer(lambda data, gap: framer.feed(data, verbose=show_packets, gap=gap))
     sock.settimeout(reorder.timeout)
     board_acked = False
@@ -995,10 +1022,190 @@ def run_receiver(args: argparse.Namespace) -> int:
                     "monitoring Paging/Inquiry channels on BOTH peer MACs! <<<"
                 )
 
+    scan_ui = getattr(args, "scan_ui", "top") if scan_links else "log"
+    scan_use_ansi = enable_windows_ansi() if scan_links else False
+    scan_alt_screen = False
+    if scan_links and scan_ui == "top" and scan_use_ansi:
+        sys.stdout.write("\x1b[?1049h\x1b[?25l")
+        sys.stdout.flush()
+        scan_alt_screen = True
+    t_last_scan_render = 0.0
+    last_scan_ver = -1
+    scan_scroll = 0
+    scan_filter = "all"
+    scan_quit = False
+    status_line_active = False
+    last_status_len = 0
+    scan_mode_desc = (
+        "BLE-only"
+        if ble_only
+        else ("Classic BR (79ch sweep)" if br_only else f"Classic BR (79ch sweep {hop_sweep_ms}ms) + BLE")
+    )
+    _msvcrt = None
+    if scan_alt_screen and sys.platform == "win32":
+        try:
+            import msvcrt as _msvcrt
+        except ImportError:
+            _msvcrt = None
+
+    def _poll_scan_keys(now_t: float) -> bool:
+        """Non-blocking keyboard handler for --scan-ui top (returns True if UI needs immediate redraw)."""
+        nonlocal scan_scroll, scan_filter, scan_quit
+        if _msvcrt is None or not scan_alt_screen:
+            return False
+        dirty = False
+        page_sz = max(5, shutil.get_terminal_size((120, 30)).lines - 5)
+        while _msvcrt.kbhit():
+            ch = _msvcrt.getch()
+            if ch in (b"\xe0", b"\x00"):
+                ext = _msvcrt.getch() if _msvcrt.kbhit() else b""
+                if ext == b"H":  # Up
+                    scan_scroll = max(0, scan_scroll - 1)
+                    dirty = True
+                elif ext == b"P":  # Down
+                    scan_scroll += 1
+                    dirty = True
+                elif ext == b"I":  # PageUp
+                    scan_scroll = max(0, scan_scroll - page_sz)
+                    dirty = True
+                elif ext == b"Q":  # PageDown
+                    scan_scroll += page_sz
+                    dirty = True
+                elif ext == b"G":  # Home
+                    scan_scroll = 0
+                    dirty = True
+                elif ext == b"O":  # End
+                    scan_scroll = 10_000_000
+                    dirty = True
+            elif ch == b"\x03":  # Ctrl+C
+                raise KeyboardInterrupt()
+            elif ch in (b"q", b"Q"):
+                scan_quit = True
+                return False
+            elif ch in (b"w", b"k"):
+                scan_scroll = max(0, scan_scroll - 1)
+                dirty = True
+            elif ch in (b"s", b"j"):
+                scan_scroll += 1
+                dirty = True
+            elif ch == b" ":
+                scan_scroll += page_sz
+                dirty = True
+            elif ch == b"b":
+                scan_scroll = max(0, scan_scroll - page_sz)
+                dirty = True
+            elif ch == b"g":
+                scan_scroll = 0
+                dirty = True
+            elif ch == b"G":
+                scan_scroll = 10_000_000
+                dirty = True
+            elif ch == b"0":
+                scan_filter = "all"
+                scan_scroll = 0
+                dirty = True
+            elif ch == b"1":
+                scan_filter = "classic"
+                scan_scroll = 0
+                dirty = True
+            elif ch == b"2":
+                scan_filter = "ble_conn"
+                scan_scroll = 0
+                dirty = True
+            elif ch == b"3":
+                scan_filter = "ble_adv"
+                scan_scroll = 0
+                dirty = True
+        if dirty:
+            _render_live_scan(now_t, force=True)
+        return dirty
+
+    def _clear_status_line() -> None:
+        nonlocal status_line_active, last_status_len
+        if status_line_active:
+            sys.stdout.write("\r" + (" " * last_status_len) + "\r")
+            sys.stdout.flush()
+            status_line_active = False
+            last_status_len = 0
+
+    def _render_live_scan(now_t: float, force: bool = False) -> None:
+        nonlocal t_last_scan_render, last_scan_ver, status_line_active, last_status_len, scan_scroll
+        if live_scanner is None:
+            return
+        dt = max(now_t - t_start, 0.0)
+        dur_s = f"/{eff_duration:.0f}s" if eff_duration > 0 else ""
+
+        if scan_ui == "top" and scan_alt_screen:
+            ver = live_scanner.version
+            elapsed_render = now_t - t_last_scan_render
+            if not force and not (ver != last_scan_ver and elapsed_render >= 0.35) and elapsed_render < 1.0:
+                return
+            term = shutil.get_terminal_size((120, 30))
+            max_rows = max(8, term.lines - 1)
+            max_cols = max(40, term.columns - 1)
+            body_txt = format_air_links_report(
+                live_scanner.snapshot(),
+                max_ble_adv=0,
+                live_header="__BODY_ONLY__",
+                section_filter=scan_filter,
+            )
+            body_lines = body_txt.splitlines()[1:]  # Drop dummy header line
+            body_rows = max(3, max_rows - 3)
+            max_scroll = max(0, len(body_lines) - body_rows)
+            if scan_scroll > max_scroll:
+                scan_scroll = max_scroll
+            vis_lines = body_lines[scan_scroll : scan_scroll + body_rows]
+            f_labels = {"all": "全部", "classic": "仅Classic", "ble_conn": "仅BLE连接", "ble_adv": "仅BLE广播"}
+            end_ln = min(len(body_lines), scan_scroll + len(vis_lines))
+            start_ln = (scan_scroll + 1) if body_lines else 0
+            hdr1 = f"=== 空口活跃链路实时扫描 ({dt:.1f}s{dur_s} | {scan_mode_desc} | 视图:{f_labels.get(scan_filter, scan_filter)}) ==="
+            hdr2 = (
+                f"BR={framer.br_count} BLE={framer.ble_count} | 显示 {start_ln}-{end_ln}/{len(body_lines)}行 | "
+                f"↑↓/PgUp/PgDn翻页 | 0全 1BR 2BLE连 3BLE广 | q/Ctrl+C退出汇总"
+            )
+            hdr3 = "-" * min(max_cols, 78)
+            buf = ["\x1b[H", hdr1[:max_cols] + "\x1b[K\n", hdr2[:max_cols] + "\x1b[K\n", hdr3[:max_cols] + "\x1b[K\n"]
+            for ln in vis_lines:
+                buf.append(ln[:max_cols] + "\x1b[K\n")
+            buf.append("\x1b[J")
+            sys.stdout.write("".join(buf))
+            sys.stdout.flush()
+            t_last_scan_render = now_t
+            last_scan_ver = ver
+            return
+
+        # Default non-scrolling incremental event-log mode: print ONLY 1 line per new discovery
+        events = live_scanner.pop_events()
+        if events:
+            _clear_status_line()
+            for ev in events:
+                print(f"[+{dt:5.1f}s] {ev}", flush=True)
+        if sys.stdout.isatty() and (force or events or (now_t - t_last_scan_render) >= 0.8):
+            cols = max(40, shutil.get_terminal_size((100, 24)).columns - 1)
+            n_cl = len(live_scanner._emitted_edge_sig) + len(live_scanner._emitted_solo_laps)
+            n_bl = len(live_scanner.ble_conn_by_aa) + len(live_scanner._emitted_ble_data)
+            n_ba = len(live_scanner._emitted_ble_adv_name)
+            st = (
+                f"[扫描中 {dt:5.1f}s{dur_s} | Classic链路={n_cl} (包={framer.br_count}) | "
+                f"BLE连接={n_bl} 具名广播={n_ba} (包={framer.ble_count}) | Ctrl+C停止并汇总]"
+            )
+            if len(st) > cols:
+                st = st[:cols]
+            pad = max(0, last_status_len - len(st))
+            sys.stdout.write("\r" + st + (" " * pad))
+            sys.stdout.flush()
+            status_line_active = True
+            last_status_len = len(st)
+            t_last_scan_render = now_t
+
     if scan_links:
-        mode_desc = "BLE-only" if ble_only else ("Classic BR (79ch sweep)" if br_only else f"Classic BR (79ch sweep {hop_sweep_ms}ms) + BLE")
-        dur_desc = f"{eff_duration:.0f}s" if eff_duration > 0 else "Ctrl+C停止"
-        print(f"[SCAN-LINKS] 开始空口链路扫描 ({mode_desc}, 时长={dur_desc}) — 提示: 目标设备断开重连或开配对可暴露双方完整48-bit MAC与设备名")
+        if not scan_alt_screen:
+            dur_desc = f"{eff_duration:.0f}s" if eff_duration > 0 else "持续扫描，按 Ctrl+C 停止并汇总"
+            print(
+                f"[SCAN-LINKS] 开始空口链路实时扫描 ({scan_mode_desc}, {dur_desc})\n"
+                f"             仅在发现新链路/补全MAC/解出设备名时打印 1 行（不刷屏）；重连目标设备可补全双方48-bit MAC",
+                flush=True,
+            )
     else:
         print("[UDP-RX] Listening for Gigabit Ethernet 'BTUD' stream... (Press Ctrl+C to stop & export)")
     try:
@@ -1010,6 +1217,11 @@ def run_receiver(args: argparse.Namespace) -> int:
             reorder.flush(now)
             if framer.pending_hop_cmds:
                 _flush_hop_cmds(framer.pending_hop_cmds)
+            if scan_links:
+                _poll_scan_keys(now)
+                if scan_quit:
+                    break
+                _render_live_scan(now)
             if not board_acked and (now - t_last_hello) >= 0.5:
                 send_board_cmd(sock, target, "HELLO")
                 t_last_hello = now
@@ -1023,6 +1235,11 @@ def run_receiver(args: argparse.Namespace) -> int:
                 if hop_session is not None:
                     _flush_hop_cmds(hop_session.check_silence_reconnect(now))
                     _flush_hop_cmds(hop_session.poll_pending_cmds())
+                if scan_links:
+                    _poll_scan_keys(now)
+                    if scan_quit:
+                        break
+                    _render_live_scan(now)
                 continue
 
             if pkt.startswith(b"ACK ") or pkt.startswith(b"ERR "):
@@ -1152,16 +1369,11 @@ def run_receiver(args: argparse.Namespace) -> int:
                 send_board_cmd(sock, target, "HOP STAT")
                 t_last_hop_stat = now
 
-            if (now - t_last_stat) >= 2.0:
+            if scan_links:
+                _render_live_scan(now)
+            elif (now - t_last_stat) >= 2.0:
                 dt = max(now - t_start, 1e-3)
-                if scan_links and not show_detail:
-                    dur_s = f"/{eff_duration:.0f}s" if eff_duration > 0 else ""
-                    print(
-                        f"[SCAN-LINKS] t={dt:4.1f}s{dur_s} | Classic BR={framer.br_count} "
-                        f"(活跃LAP={len(framer.br_laps_seen)}) | BLE={framer.ble_count} "
-                        f"(活跃连接={len(framer.ble_conns_seen)})"
-                    )
-                elif show_detail:
+                if show_detail:
                     kbps = (bin_writer.total_bytes / 1024.0) / dt
                     mode_s = "EDR-IQ" if framer.saw_iq else ("EDR-Phase" if (flags & 1) else "BR-Bits")
                     print(
@@ -1173,11 +1385,21 @@ def run_receiver(args: argparse.Namespace) -> int:
                     )
                 t_last_stat = now
     except KeyboardInterrupt:
+        if scan_alt_screen:
+            sys.stdout.write("\x1b[?25h\x1b[?1049l")
+            sys.stdout.flush()
+            scan_alt_screen = False
+        _clear_status_line()
         if scan_links:
-            print("\n[SCAN-LINKS] Ctrl+C received — analyzing captured links...")
+            print("[SCAN-LINKS] 已停止扫描，输出最终汇总...")
         else:
             print("\n[UDP-RX] Ctrl+C received — stopping capture and exporting files...")
     finally:
+        if scan_alt_screen:
+            sys.stdout.write("\x1b[?25h\x1b[?1049l")
+            sys.stdout.flush()
+            scan_alt_screen = False
+        _clear_status_line()
         if snf8_ble_hop_active:
             try:
                 send_board_cmd(sock, target, "BLE HOP OFF")
@@ -1255,10 +1477,10 @@ def run_receiver(args: argparse.Namespace) -> int:
         return 0
     raw_bytes = bin_writer.read_for_decode()
 
-    if scan_links:
-        br_pkts, ble_raw = parse_dualmode_stream(raw_bytes, uap_by_lap=uap_map, verbose=show_detail)
-        rep = analyze_air_links(br_pkts, ble_raw)
-        print(format_air_links_report(rep))
+    if scan_links and live_scanner is not None:
+        live_scanner.flush_pending()
+        rep = live_scanner.snapshot()
+        print(format_air_links_report(rep, max_ble_adv=0))
         return 0
 
     # Pass live CLK[27:0] lock from HopTrackSession if acquired (both single target & peer CLKN map)
@@ -1989,9 +2211,10 @@ def main():
     parser.add_argument("--bind-ip", type=str, default="0.0.0.0", help="Local PC NIC IP to bind (e.g. 192.168.1.100 to bypass VPN/Mihomo TUN)")
     parser.add_argument("--board-port", type=int, default=5000, help="Board UDP port (default 5000)")
     parser.add_argument("--local-port", type=int, default=5000, help="Local PC UDP bind port (default 5000)")
-    parser.add_argument("--duration", type=float, default=None, help="Capture duration in seconds (default 0=until Ctrl+C; 15s for --scan-links)")
+    parser.add_argument("--duration", type=float, default=None, help="Capture duration in seconds (default 0=until Ctrl+C)")
     parser.add_argument("--out-prefix", type=str, default=None, help="Output file prefix (default sim_data/live_capture; omitted in --scan-links skips saving files)")
-    parser.add_argument("--scan-links", action="store_true", help="Blind over-the-air scan (Classic BR + BLE): list active links, both sides' MACs & device names")
+    parser.add_argument("--scan-links", action="store_true", help="Live over-the-air scan (Classic BR + BLE): print newly decoded links/MACs/names in real time")
+    parser.add_argument("--scan-ui", type=str, default="top", choices=["top", "log"], help="--scan-links display style: top (default on TTY: flicker-free full-screen panel with ↑↓/PgUp/PgDn scroll & 0/1/2/3 filter) or log (1 line per discovery)")
     parser.add_argument("--no-timestamp", action="store_true", help="Do not place outputs into a YYYYMMDD_HHMMSS timestamp subfolder")
     parser.add_argument("--lap", type=str, default=None, help="Hot-load Classic target LAP into Slot 2 (e.g. 0x375FCA)")
     parser.add_argument("--track-lap", type=str, default=None, help="Enable single-board 79-ch tracker for target LAP (6 hex digits) or AUTO")
@@ -2028,7 +2251,9 @@ def main():
     parser.add_argument("--ble-aa-err", type=int, default=None, choices=[0, 1, 2], help="SNF10 DSP: BLE 32b AA Hamming bit-error tolerance (0..2, default 1)")
     parser.add_argument("--hop-ppm", type=int, default=None, choices=[0, 1], help="SNF10 DSP: 2nd-order crystal ppm frequency integrator in PL hop controller (default 1)")
     parser.add_argument("--max-err", type=int, default=4, help="Classic Sync Word bit-error tolerance (0..7)")
-    parser.add_argument("--thresh", type=int, default=None, help="Live update ENV_THRESH")
+    parser.add_argument("--thresh", type=int, default=None, help="Live update ENV_THRESH (firmware default 200)")
+    parser.add_argument("--rx-gain-mode", type=str, default=None, choices=["mgc", "fast", "slow", "0", "1", "2"], help="Live switch AD9361 RX gain mode (mgc=0 default, fast=1 Fast-Attack AGC, slow=2 Slow-Attack AGC)")
+    parser.add_argument("--rx-gain-db", type=int, default=None, help="Manual AD9361 RX gain in dB (0..71, default 50; implies --rx-gain-mode mgc)")
     parser.add_argument("--wireshark-pipe", action="store_true", help="Stream decoded BR/EDR packets live to Wireshark Named Pipe")
     parser.add_argument("--pipe-name", type=str, default=r"\\.\pipe\bt_sniffer_live", help="Windows Named Pipe path")
     parser.add_argument(

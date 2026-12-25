@@ -1130,6 +1130,7 @@ class ClassicHopTrackSession:
         self.clock_history: Dict[int, List[Tuple[int, int, int]]] = {}
         self._page_clock_hints: Dict[int, Tuple[int, int]] = {}
         self._pending_switch: Optional[_PendingSwitch] = None
+        self._rswitch_fhs_hint: Optional[Tuple[int, int, int, int]] = None  # (m_lap, clk27_1, ts_ns, new_lt)
         self._pending_afh: Optional[Tuple[int, bool, int]] = None
         self._exact_afh_guard_until_clk: Optional[int] = None
         self._last_fast_basic_ts_ns: int = 0
@@ -1264,6 +1265,7 @@ class ClassicHopTrackSession:
             self._pending_cmds.clear()
         pcmd = self.build_page_watch_cmd()
         self._pending_switch = None
+        self._rswitch_fhs_hint = None
         self._need_resume_anchor = False
         self.raw_frames = []
         self.band_dwells_lo = 0
@@ -1447,6 +1449,7 @@ class ClassicHopTrackSession:
         ):
             self.awaiting_reconnect = True
             self._pending_switch = None
+            self._rswitch_fhs_hint = None
             self._pending_afh = None
             self._exact_afh_guard_until_clk = None
             self._last_fast_basic_ts_ns = 0
@@ -1543,6 +1546,7 @@ class ClassicHopTrackSession:
             self.known_uap = uap
             self.uap_by_lap[target_lap] = uap
             self._pending_switch = None
+            self._rswitch_fhs_hint = None
             self._pending_afh = None
             self._exact_afh_guard_until_clk = None
             self._record_anchor(target_lap, uap, lock_res["clk27_1"], lock_res["ts_anchor_ns"])
@@ -1655,11 +1659,21 @@ class ClassicHopTrackSession:
         new_lt = None
         if switching:
             sw = self._pending_switch
-            if sw is None or not sw.accepted or sw.peer_lap != lap or self._switch_age(ts_ns) is None:
-                return None
-            if sw.fhs:
-                anchor = sw.fhs[:2]
-                new_lt = sw.fhs[2]
+            if sw is not None and sw.accepted and sw.peer_lap == lap and self._switch_age(ts_ns) is not None:
+                if sw.fhs:
+                    anchor = sw.fhs[:2]
+                    new_lt = sw.fhs[2]
+            else:
+                hint = self._rswitch_fhs_hint
+                if hint is None or hint[0] != lap or not (0 < ts_ns - hint[2] <= 60_000_000):
+                    return None
+                anchor = (hint[1], hint[2])
+                new_lt = hint[3]
+        elif self._rswitch_fhs_hint is not None:
+            hint = self._rswitch_fhs_hint
+            if hint[0] == lap and 0 < ts_ns - hint[2] <= 60_000_000:
+                anchor = (hint[1], hint[2])
+                new_lt = hint[3]
         if anchor is None or uap is None or ts_ns <= anchor[1]:
             return None
         clk = (anchor[0] + round((ts_ns - anchor[1]) / BT_SLOT_NS)) & CLK27_MASK
@@ -1671,10 +1685,11 @@ class ClassicHopTrackSession:
             seed = candidate & 63
             dec = decode_pfbr_frame(fr, self.uap_by_lap, clk_lock_by_lap={lap: (uap, seed, ts_ns)})
             lt = dec.get("hdr18", 0) & 7
+            lt_ok = (lt == new_lt and 1 <= lt <= 7) if new_lt is not None else (1 <= lt <= 6)
             if (not dec.get("hec_ok") or dec.get("clk6_1") != seed or dec.get("pkt_type_id") == 2
-                    or not 1 <= lt <= 6 or (new_lt is not None and new_lt != lt)):
+                    or not lt_ok):
                 continue
-            return self._lock_basic("RSWITCH" if switching else "BASIC79", lap, uap, candidate, ts_ns)
+            return self._lock_basic("RSWITCH" if (switching or new_lt is not None) else "BASIC79", lap, uap, candidate, ts_ns)
         return None
 
     def _try_instant_fhs_lock(self, fr: dict, lap: int) -> Optional[List[str]]:
@@ -1722,11 +1737,15 @@ class ClassicHopTrackSession:
                 sw = self._pending_switch
                 if (sw and sw.accepted and self.lock and lap == self.target_lap and sw.peer_lap == m_lap
                         and age is not None and age < NEW_CONNECTION_TO and lt == sw.lt_addr
-                        and 1 <= fhs["lt_addr"] <= 6
+                        and 1 <= fhs["lt_addr"] <= 7
                         and fr.get("rf_ch") == bt_hop_connection(
                             ((uap_c & 15) << 24) | lap, (sw.instant + age) & CLK27_MASK,
                             self.lock["afh_en"], self.lock["afh_map"])):
                     sw.fhs = (clk27_1, ts_ns, fhs["lt_addr"])
+                elif 1 <= fhs["lt_addr"] <= 7:
+                    # Fallback when LMP_switch_req was missed (or in PAGE_WATCH):
+                    # remember the CRC+BCH-verified Role-Switch FHS and confirm on first new-channel packet.
+                    self._rswitch_fhs_hint = (m_lap, clk27_1, ts_ns, fhs["lt_addr"])
                 return []
             if (self.state == "TRACKING" and not self.awaiting_reconnect and m_lap != self.target_lap
                     and (self._pending_switch or ts_ns - self.last_target_pkt_ts_ns < self.reconnect_silence_s * 1e9)):
@@ -1779,6 +1798,7 @@ class ClassicHopTrackSession:
             self._silent_refine_fails = 0
             self._reset_pc_drift()
             self._pending_switch = None
+            self._rswitch_fhs_hint = None
             self._pending_afh = None
             self._exact_afh_guard_until_clk = None
             self._last_fast_basic_ts_ns = 0
@@ -1891,7 +1911,7 @@ class ClassicHopTrackSession:
             cmds.extend(fhs_cmds)
             return cmds
 
-        if self.state == "PAGE_WATCH" and self.awaiting_reconnect:
+        if self.state == "PAGE_WATCH" and (self.awaiting_reconnect or self._rswitch_fhs_hint is not None):
             cmd = self._try_peer_lock(hdr_fr, lap, switching=False)
             if cmd:
                 cmds.append(cmd)

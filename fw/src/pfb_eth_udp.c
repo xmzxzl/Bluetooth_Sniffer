@@ -769,6 +769,39 @@ static void eth_handle_udp_cmd(pfb_eth_ctx_t *ctx,
             }
             eth_send_udp_to(ctx, src_mac, src_ip, src_port, (const uint8_t *)ack, (uint16_t)strlen(ack));
         }
+    } else if (strncmp(cmd, "GAIN", 4) == 0) {
+        static const char *const k_gmode_names[3] = {"MGC", "FAST_AGC", "SLOW_AGC"};
+        unsigned req_mode = 0U;
+        long req_db = 50L;
+        uint8_t cur_mode = 0U;
+        int32_t cur_db = 0;
+        if (cmd[4] == ' ') {
+            int np = sscanf(cmd + 5, "%u %ld", &req_mode, &req_db);
+            if (np >= 1 && req_mode <= 2U) {
+                int32_t rc = pfb_hop_set_rx_gain((uint8_t)req_mode, (int32_t)req_db, (np >= 2) ? 1U : 0U);
+                if (rc == 0 && pfb_hop_get_rx_gain(&cur_mode, &cur_db) == 0) {
+                    const char *mname = (cur_mode <= 2U) ? k_gmode_names[cur_mode] : "UNK";
+                    printf("[ETH] Live GAIN switch: mode=%u(%s) db=%ld\r\n",
+                           (unsigned)cur_mode, mname, (long)cur_db);
+                    snprintf(ack, sizeof(ack), "ACK GAIN mode=%u(%s) db=%ld",
+                             (unsigned)cur_mode, mname, (long)cur_db);
+                } else {
+                    snprintf(ack, sizeof(ack), "ERR GAIN %ld", (long)rc);
+                }
+            } else {
+                snprintf(ack, sizeof(ack), "ERR GAIN ARGS");
+            }
+        } else {
+            int32_t rc = pfb_hop_get_rx_gain(&cur_mode, &cur_db);
+            if (rc == 0) {
+                const char *mname = (cur_mode <= 2U) ? k_gmode_names[cur_mode] : "UNK";
+                snprintf(ack, sizeof(ack), "ACK GAIN mode=%u(%s) db=%ld",
+                         (unsigned)cur_mode, mname, (long)cur_db);
+            } else {
+                snprintf(ack, sizeof(ack), "ERR GAIN %ld", (long)rc);
+            }
+        }
+        eth_send_udp_to(ctx, src_mac, src_ip, src_port, (const uint8_t *)ack, (uint16_t)strlen(ack));
     } else if (strncmp(cmd, "HOP ", 4) == 0) {
         const char *sub = cmd + 4;
         if (strncmp(sub, "PROF ", 5) == 0) {

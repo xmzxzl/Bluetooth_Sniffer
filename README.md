@@ -38,7 +38,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-一键扫描空口活跃链路（未知 MAC 时先列出 Classic / BLE 双方 MAC、设备名和推荐抓包命令，默认扫 15s 不落盘）：
+一键实时扫描空口活跃链路（未知 MAC 时打开 `htop` 风格原地刷新看板，支持 `↑↓/PgUp/PgDn` 翻页查看全部条目、`0/1/2/3` 分类筛选，按 `q`/`Ctrl+C` 退出汇总，默认不落盘；也可加 `--scan-ui log` 切增量事件行模式）：
 
 ```powershell
 .\.venv\Scripts\python.exe bt_live_udp_receiver.py --board-ip 192.168.1.10 --bind-ip 192.168.1.100 --scan-links

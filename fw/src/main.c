@@ -249,9 +249,9 @@ AD9361_InitParam default_init_param = {
 	0,		//xo_disable_use_ext_refclk_enable *** adi,xo-disable-use-ext-refclk-enable
 	{8, 5920},	//dcxo_coarse_and_fine_tune[2] *** adi,dcxo-coarse-and-fine-tune
 	CLKOUT_DISABLE,	//clk_output_mode_select *** adi,clk-output-mode-select
-	/* Gain Control */
-	2,		//gc_rx1_mode *** adi,gc-rx1-mode
-	2,		//gc_rx2_mode *** adi,gc-rx2-mode
+	/* Gain Control: 0=MGC (avoids Slow-Attack AGC 15-25ms desensitization in 625us BT TDD near-far) */
+	0,		//gc_rx1_mode *** adi,gc-rx1-mode
+	0,		//gc_rx2_mode *** adi,gc-rx2-mode
 	58,		//gc_adc_large_overload_thresh *** adi,gc-adc-large-overload-thresh
 	4,		//gc_adc_ovr_sample_size *** adi,gc-adc-ovr-sample-size
 	47,		//gc_adc_small_overload_thresh *** adi,gc-adc-small-overload-thresh
@@ -316,7 +316,7 @@ AD9361_InitParam default_init_param = {
 	1,		//fagc_rst_gla_engergy_lost_sig_thresh_exceeded_en ***  adi,fagc-rst-gla-engergy-lost-sig-thresh-exceeded-enable
 	1,		//fagc_rst_gla_engergy_lost_goto_optim_gain_en ***  adi,fagc-rst-gla-engergy-lost-goto-optim-gain-enable
 	10,		//fagc_rst_gla_engergy_lost_sig_thresh_below_ll ***  adi,fagc-rst-gla-engergy-lost-sig-thresh-below-ll
-	8,		//fagc_energy_lost_stronger_sig_gain_lock_exit_cnt ***  adi,fagc-energy-lost-stronger-sig-gain-lock-exit-cnt
+	4,		//fagc_energy_lost_stronger_sig_gain_lock_exit_cnt ***  adi,fagc-energy-lost-stronger-sig-gain-lock-exit-cnt
 	1,		//fagc_rst_gla_large_adc_overload_en ***  adi,fagc-rst-gla-large-adc-overload-enable
 	1,		//fagc_rst_gla_large_lmt_overload_en ***  adi,fagc-rst-gla-large-lmt-overload-enable
 	0,		//fagc_rst_gla_en_agc_pulled_high_en ***  adi,fagc-rst-gla-en-agc-pulled-high-enable
@@ -1035,14 +1035,23 @@ int main(void)
 	 *   - BLE=1 (all BLE devices on Ch37/Ch38/Ch0..12)
 	 *   - BR/EDR=1 + Promisc=1 (hardware BCH(64,30) catches EVERY unknown Classic MAC!)
 	 *   - edr_phase_en=0 default (BR bitstream + low BW; switch `--edr-phase 1` live via UDP!)
-	 *   - thresh=700 (clean above noise floor so NULL stops at 36B!)
+	 *   - thresh=200 (above ~70 noise floor with per-channel snr_shift=+6dB, +11 dB weak-peer headroom!)
 	 */
 #ifndef SNF5_USE_ETH_LIVE
 #define SNF5_USE_ETH_LIVE 1
 #endif
-	if (sniffer_s5_init(2422U, 700, 1, 1, 0, 4) == 0) {
+	if (sniffer_s5_init(2422U, 200, 1, 1, 0, 4) == 0) {
 	    /* Calibrate AD9361 RX Fast-Lock 2-profile plan (48 MSPS: 2422 / 2462 MHz) */
 	    pfb_hop_init(ad9361_phy, PFB_HOP_PLAN_48CH);
+	    /* Default MGC 50 dB: ~45+ dB simultaneous Master/Slave near-far dynamic range with 0 TDD AGC lag */
+	    if (pfb_hop_set_rx_gain(0U, 50, 1U) == 0) {
+	        uint8_t gm = 0U;
+	        int32_t gdb = 0;
+	        if (pfb_hop_get_rx_gain(&gm, &gdb) == 0) {
+	            printf("[SNF10] AD9361 RX Gain armed: mode=%u (0=MGC,1=FAST_AGC,2=SLOW_AGC) gain=%ld dB, ENV_THRESH=200\r\n",
+	                   (unsigned)gm, (long)gdb);
+	        }
+	    }
 	    /* Optional dedicated high-tolerance Slot 2 (for weak-SNR target up to 4-bit AC err) */
 	    sniffer_s5_set_br_lap(2, 0x375FCA, 1);
 
