@@ -2477,7 +2477,13 @@ def write_ellisys_bredr_bttrp(
                             p_prev = ota_mc_pkts[i - 1]
                             clk_prev = int(p_prev["clock_28"]) & 0x0FFFFFFF
                             ticks_run = int(round((t_run - t_prev_gap) / 312_500.0))
-                            lt_run = (p_prev["hdr18"] & 7) or def_lt
+                            lt_next = 0
+                            for pk_n in ota_mc_pkts[i : i + 16]:
+                                lt_c = int(pk_n["hdr18"]) & 7
+                                if lt_c != 0:
+                                    lt_next = lt_c
+                                    break
+                            lt_run = lt_next or (p_prev["hdr18"] & 7) or def_lt
                             ota_mc_anchors.append((
                                 lead_run, (clk_prev + ticks_run) & 0x0FFFFFFC, lt_run, 0,
                             ))
@@ -2719,6 +2725,7 @@ def write_ellisys_bredr_bttrp(
             if win_end <= 0:
                 continue
             has_conn_setup = False
+            setup_pkt: Optional[dict] = None
             fhs_anchor_cand: Optional[dict] = None
             for j in range(i, len(lap_pkts)):
                 pj = lap_pkts[j]
@@ -2734,6 +2741,7 @@ def write_ellisys_bredr_bttrp(
                     fhs_anchor_cand = pj
                 if _is_plain_lmp_op(pj) in _CONN_SETUP_OPS:
                     has_conn_setup = True
+                    setup_pkt = pj
                     break
             if not has_conn_setup and fhs_anchor_cand is None:
                 continue
@@ -2746,7 +2754,7 @@ def write_ellisys_bredr_bttrp(
                 old_base = max(prev_old_base + 4096, 1024 + ((t_cur // 312500) & ~0x7F)) & 0x07FFFF80
                 if old_base < 1024:
                     old_base = prev_old_base + 4096
-                lt_re = (p_cur["hdr18"] & 7) or b_lt
+                lt_re = ((setup_pkt["hdr18"] & 7) if setup_pkt is not None else 0) or (p_cur["hdr18"] & 7) or b_lt
                 _emit_role_switch(t_cur, cur_clk, lt_re, old_base, include_poll_null=False)
                 used_windows.append((t_cur - 10_625_000, t_cur - 100_000))
                 rs_any_exclude_windows.append((t_cur - 10_675_000, t_cur - 100_000))
@@ -2761,7 +2769,7 @@ def write_ellisys_bredr_bttrp(
                 old_base = max(prev_old_base + 4096, 1024 + ((t_re_poll // 312500) & ~0x7F)) & 0x07FFFF80
                 if old_base < 1024:
                     old_base = prev_old_base + 4096
-                lt_re = (p_cur["hdr18"] & 7) or b_lt
+                lt_re = ((setup_pkt["hdr18"] & 7) if setup_pkt is not None else 0) or (p_cur["hdr18"] & 7) or b_lt
                 _emit_role_switch(t_re_poll, (cur_clk - dt_re) & 0x0FFFFFFF, lt_re, old_base, include_poll_null=True)
                 used_windows.append((t_re_poll - pre_poll_ns, t_re_poll + post_poll_ns))
                 rs_exclude_windows.append((t_re_poll - pre_poll_ns - 50_000, t_re_poll + post_poll_ns + 50_000))
@@ -3087,22 +3095,56 @@ def _pcap_transport_code(p: dict) -> int:
     return 3
 
 
-def write_wireshark_bredr_pcap(br_pkts: List[dict], out_path: Path) -> int:
+def infer_capture_start_epoch_ns(bin_path: Optional[Path] = None, duration_ns: int = 0) -> int:
+    """
+    Infer capture start wall-clock timestamp (Unix epoch nanoseconds) for Wireshark PCAP:
+    1) Prefer timestamped capture directory name `YYYYMMDD_HHMMSS...` if present;
+    2) Otherwise use `.bin` file mtime minus capture duration;
+    3) Fallback to current wall-clock time minus duration.
+    """
+    if bin_path is not None:
+        p = Path(bin_path)
+        m = re.match(r"^(\d{8}_\d{6})(?:[-_]|$)", p.parent.name)
+        if m:
+            try:
+                return int(time.mktime(time.strptime(m.group(1), "%Y%m%d_%H%M%S")) * 1_000_000_000)
+            except Exception:
+                pass
+        try:
+            if p.exists():
+                return max(0, int(p.stat().st_mtime * 1_000_000_000) - max(0, int(duration_ns)))
+        except Exception:
+            pass
+    return max(0, time.time_ns() - max(0, int(duration_ns)))
+
+
+def write_wireshark_bredr_pcap(
+    br_pkts: List[dict],
+    out_path: Path,
+    start_epoch_ns: Optional[int] = None,
+) -> int:
     """
     Export decoded Classic Bluetooth BR/EDR packets to Wireshark standard
-    `LINKTYPE_BLUETOOTH_BREDR_BB` (DLT = 255, exact 22-byte pseudo-header).
+    `LINKTYPE_BLUETOOTH_BREDR_BB` (DLT = 255, exact 22-byte pseudo-header)
+    with nanosecond-resolution absolute Unix wall-clock timestamps.
     """
     sorted_pkts = sorted(br_pkts, key=lambda p: p["ts_ns"])
     if not sorted_pkts:
         return 0
     t0_ns = sorted_pkts[0]["ts_ns"]
+    dur_ns = max(0, int(sorted_pkts[-1]["ts_ns"] - t0_ns))
+    base_epoch_ns = (
+        int(start_epoch_ns)
+        if start_epoch_ns is not None
+        else max(0, time.time_ns() - dur_ns)
+    )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with open(out_path, "wb") as f:
         f.write(struct.pack("<IHHiIII", PCAP_MAGIC_NS, 2, 4, 0, 0, 65535, DLT_BLUETOOTH_BREDR_BB))
         for p in sorted_pkts:
-            rel_ns = max(0, int(p["ts_ns"] - t0_ns))
-            ts_sec = (rel_ns // 1_000_000_000) & 0xFFFFFFFF
-            ts_nsec = int(rel_ns % 1_000_000_000)
+            abs_ns = base_epoch_ns + max(0, int(p["ts_ns"] - t0_ns))
+            ts_sec = (abs_ns // 1_000_000_000) & 0xFFFFFFFF
+            ts_nsec = int(abs_ns % 1_000_000_000)
             rf_ch = max(0, min(78, int(p["rf_ch"])))
             sig_pwr = max(-128, min(127, int(p["rssi_dbm"])))
             noise_pwr = max(-128, min(127, int(p["noise_dbm"])))
@@ -5001,7 +5043,9 @@ def main():
 
     if br_pkts:
         br_pcap = out_base.parent / f"{out_base.name}_bredr.pcap"
-        n_w = write_wireshark_bredr_pcap(br_pkts, br_pcap)
+        br_dur_ns = max(0, max(p["ts_ns"] for p in br_pkts) - min(p["ts_ns"] for p in br_pkts))
+        cap_start_epoch_ns = infer_capture_start_epoch_ns(Path(args.bin) if args.bin else None, duration_ns=br_dur_ns)
+        n_w = write_wireshark_bredr_pcap(br_pkts, br_pcap, start_epoch_ns=cap_start_epoch_ns)
         print(f"\n[Wireshark BR/EDR] 已导出 {n_w} 个 Classic 包 (DLT=255) -> {br_pcap}")
         br_bttrp = out_base.parent / f"{out_base.name}_bredr.bttrp"
         n_eb = write_ellisys_bredr_bttrp(
@@ -5032,7 +5076,9 @@ def main():
         all_air, _, meta_list, conns = analyze_stage3_stream(ble_raw)
         print_ble_summary(all_air, meta_list, conns, show_all=True)
         n_bt = write_ellisys_bttrp(all_air, out_base.parent / f"{out_base.name}_ble.bttrp", include_crc_fail=False)
-        n_pc = write_wireshark_pcap(all_air, out_base.parent / f"{out_base.name}_ble.pcap", include_crc_fail=True)
+        ble_dur_ns = (max(p.timestamp_ns for p in all_air) - min(p.timestamp_ns for p in all_air)) if all_air else 0
+        ble_start_epoch_ns = infer_capture_start_epoch_ns(Path(args.bin) if args.bin else None, duration_ns=ble_dur_ns)
+        n_pc = write_wireshark_pcap(all_air, out_base.parent / f"{out_base.name}_ble.pcap", include_crc_fail=True, start_epoch_ns=ble_start_epoch_ns)
         print(f"[Ellisys BLE] 已导出 {n_bt} 个 BLE 包 -> {out_base.parent / f'{out_base.name}_ble.bttrp'}")
         print(f"[Wireshark BLE] 已导出 {n_pc} 个 BLE 包 (DLT=256) -> {out_base.parent / f'{out_base.name}_ble.pcap'}")
 

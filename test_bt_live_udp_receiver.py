@@ -329,6 +329,31 @@ class CaptureTests(unittest.TestCase):
         self.assertIn("COMPLETE 3/3 HANDSHAKE #1 CAUGHT", out2.getvalue())
         self.assertIn("[SC 2/2 AU_RAND]", out2.getvalue())
 
+        # Case 3: One-sided Host SC (req page 1=0x0B, res page 1=0x03) + Page 2 SAM bit 3 (0x1F) -> E0 (1 AU_RAND passes)
+        framer3 = rx.LiveStreamFramer({lap: uap}, show_detail=False)
+        out3 = io.StringIO()
+        with redirect_stdout(out3):
+            framer3._check_live_lmp_handshake(mk_dm1(bytes([(127 << 1), 3, 1, 2, 0x0B]) + b"\x00" * 7, 1_000_000_000))
+            framer3._check_live_lmp_handshake(mk_dm1(bytes([(127 << 1), 4, 1, 2, 0x03]) + b"\x00" * 7, 1_001_000_000))
+            framer3._check_live_lmp_handshake(mk_dm1(bytes([(127 << 1), 4, 2, 2, 0x1F, 0x03]) + b"\x00" * 6, 1_002_000_000))
+            framer3._check_live_lmp_handshake(mk_dm1(bytes([(11 << 1)]) + b"\x33" * 16, 1_005_000_000))
+            framer3._check_live_lmp_handshake(mk_dm1(bytes([(12 << 1)]) + b"\x12\x34\x56\x78", 1_008_000_000))
+            framer3._check_live_lmp_handshake(mk_dm1(bytes([(17 << 1)]) + b"\x77" * 16, 1_015_000_000))
+        self.assertIn("COMPLETE 3/3 HANDSHAKE #1 CAUGHT", out3.getvalue())
+        self.assertNotIn("SC 1/2", out3.getvalue())
+
+        # Case 4: Both Hosts support SC (req & res page 1 bit 3 = 1) -> single AU_RAND must warn SC 1/2
+        framer4 = rx.LiveStreamFramer({lap: uap}, show_detail=False)
+        out4 = io.StringIO()
+        with redirect_stdout(out4):
+            framer4._check_live_lmp_handshake(mk_dm1(bytes([(127 << 1), 3, 1, 2, 0x0B]) + b"\x00" * 7, 1_000_000_000))
+            framer4._check_live_lmp_handshake(mk_dm1(bytes([(127 << 1), 4, 1, 2, 0x0B]) + b"\x00" * 7, 1_001_000_000))
+            framer4._check_live_lmp_handshake(mk_dm1(bytes([(11 << 1)]) + b"\x44" * 16, 1_005_000_000))
+            framer4._check_live_lmp_handshake(mk_dm1(bytes([(12 << 1)]) + b"\x12\x34\x56\x78", 1_008_000_000))
+            framer4._check_live_lmp_handshake(mk_dm1(bytes([(17 << 1)]) + b"\x88" * 16, 1_015_000_000))
+        self.assertIn("2nd LMP_au_rand (SC 1/2)", out4.getvalue())
+        self.assertNotIn("COMPLETE 3/3 HANDSHAKE", out4.getvalue())
+
     def test_air_link_scanner_classic_fhs_lmp_names_and_ble(self):
         from analyze_ble_ila import BLE_ADV_AA, BLE_CRC_INIT, ble_crc24
         from ble_sniffer_stage3_host import build_pfbs_frame
@@ -445,6 +470,53 @@ class CaptureTests(unittest.TestCase):
         self.assertIn("THRESH 180", cmds)
         self.assertIn("GAIN 0 52", cmds)
         self.assertIn("GAIN 1", cmds_fast)
+
+    def test_wireshark_pcap_uses_absolute_timestamps(self):
+        import struct, time as _time
+        from bttrp_pcap_exporter import BleAirPacket, write_wireshark_pcap
+        d = rx.bt_bredr_decoder
+        # 1) infer_capture_start_epoch_ns parses YYYYMMDD_HHMMSS folder name accurately
+        folder_bin = self.base.parent / "20261225_141658-141933" / "classic_live.bin"
+        inferred_ns = d.infer_capture_start_epoch_ns(folder_bin, duration_ns=155_000_000_000)
+        expected_sec = int(_time.mktime(_time.strptime("20261225_141658", "%Y%m%d_%H%M%S")))
+        self.assertEqual(inferred_ns // 1_000_000_000, expected_sec)
+
+        # 2) Classic DLT=255 PCAP writes absolute Unix epoch seconds + nanoseconds
+        br_pcap = self.base.parent / "abs_bredr.pcap"
+        base_ns = expected_sec * 1_000_000_000 + 250_000_000
+        pkts = [
+            dict(ts_ns=10_000_000_000, rf_ch=10, rssi_dbm=-35, noise_dbm=-85, ac_err=0,
+                 rate_code=0, pkt_type_id=1, corr_hdr_bits=0, corr_pay_bits=0,
+                 lap=A, uap=0x56, hdr18=0x0001, is_id_pkt=False, hec_ok=True,
+                 crc_ok=False, payload_bytes=b""),
+            dict(ts_ns=11_500_000_000, rf_ch=12, rssi_dbm=-36, noise_dbm=-85, ac_err=0,
+                 rate_code=0, pkt_type_id=1, corr_hdr_bits=0, corr_pay_bits=0,
+                 lap=A, uap=0x56, hdr18=0x0001, is_id_pkt=False, hec_ok=True,
+                 crc_ok=False, payload_bytes=b""),
+        ]
+        self.assertEqual(d.write_wireshark_bredr_pcap(pkts, br_pcap, start_epoch_ns=base_ns), 2)
+        raw_br = br_pcap.read_bytes()
+        s0, ns0, incl0, _ = struct.unpack("<IIII", raw_br[24:40])
+        s1, ns1, _, _ = struct.unpack("<IIII", raw_br[40 + incl0 : 56 + incl0])
+        self.assertEqual((s0, ns0), (expected_sec, 250_000_000))
+        self.assertEqual((s1, ns1), (expected_sec + 1, 750_000_000))
+
+        # 3) BLE DLT=256 PCAP writes absolute Unix epoch seconds + nanoseconds
+        ble_pcap = self.base.parent / "abs_ble.pcap"
+        ble_pkts = [
+            BleAirPacket(timestamp_ns=5_000_000_000, ble_channel=37, access_address=0x8E89BED6,
+                         pdu_bytes=b"\x00\x06\x11\x22\x33\x44\x55\x66", crc_bytes=b"\xaa\xbb\xcc",
+                         crc_ok=True, rssi_dbm=-40, noise_dbm=-90),
+            BleAirPacket(timestamp_ns=7_125_000_000, ble_channel=38, access_address=0x8E89BED6,
+                         pdu_bytes=b"\x00\x06\x11\x22\x33\x44\x55\x66", crc_bytes=b"\xaa\xbb\xcc",
+                         crc_ok=True, rssi_dbm=-40, noise_dbm=-90),
+        ]
+        self.assertEqual(write_wireshark_pcap(ble_pkts, ble_pcap, start_epoch_ns=base_ns), 2)
+        raw_ble = ble_pcap.read_bytes()
+        bs0, bns0, bincl0, _ = struct.unpack("<IIII", raw_ble[24:40])
+        bs1, bns1, _, _ = struct.unpack("<IIII", raw_ble[40 + bincl0 : 56 + bincl0])
+        self.assertEqual((bs0, bns0), (expected_sec, 250_000_000))
+        self.assertEqual((bs1, bns1), (expected_sec + 2, 375_000_000))
 
 
 if __name__ == "__main__":

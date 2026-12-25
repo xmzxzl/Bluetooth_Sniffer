@@ -13,6 +13,7 @@ References:
 """
 
 import struct
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, List, Optional
@@ -151,16 +152,25 @@ def write_wireshark_pcap(
     packets: Iterable[BleAirPacket],
     out_path: Path,
     include_crc_fail: bool = True,
+    start_epoch_ns: Optional[int] = None,
 ) -> int:
     """
     Write BLE over-the-air packets to a nanosecond-resolution libpcap file
-    with LINKTYPE_BLUETOOTH_LE_LL_WITH_PHDR (DLT = 256) for Wireshark.
+    with LINKTYPE_BLUETOOTH_LE_LL_WITH_PHDR (DLT = 256) for Wireshark
+    using absolute Unix wall-clock timestamps.
     """
     pkt_list: List[BleAirPacket] = [
         p for p in packets
         if (include_crc_fail or p.crc_ok) and len(p.pdu_bytes) >= 2 and len(p.crc_bytes) == 3
     ]
     pkt_list.sort(key=lambda p: p.timestamp_ns)
+    t0_ns = pkt_list[0].timestamp_ns if pkt_list else 0
+    dur_ns = max(0, int(pkt_list[-1].timestamp_ns - t0_ns)) if pkt_list else 0
+    base_epoch_ns = (
+        int(start_epoch_ns)
+        if start_epoch_ns is not None
+        else max(0, time.time_ns() - dur_ns)
+    )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with open(out_path, "wb") as f:
@@ -168,8 +178,9 @@ def write_wireshark_pcap(
         f.write(struct.pack("<IHHiIII", PCAP_MAGIC_NS, 2, 4, 0, 0, 65535, DLT_BLUETOOTH_LE_LL_WITH_PHDR))
 
         for p in pkt_list:
-            ts_sec = int(p.timestamp_ns // 1_000_000_000)
-            ts_nsec = int(p.timestamp_ns % 1_000_000_000)
+            abs_ns = base_epoch_ns + max(0, int(p.timestamp_ns - t0_ns))
+            ts_sec = (abs_ns // 1_000_000_000) & 0xFFFFFFFF
+            ts_nsec = int(abs_ns % 1_000_000_000)
 
             rf_ch = ble_logical_to_rf_channel(p.ble_channel)
             sig_pwr = max(-128, min(127, int(p.rssi_dbm)))

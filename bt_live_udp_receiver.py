@@ -141,6 +141,8 @@ class WindowsNamedPipePcap:
         self.dlt = dlt
         self.handle = None
         self.connected = False
+        self._ts0_ns: Optional[int] = None
+        self._epoch0_ns: Optional[int] = None
         self._k32 = ctypes.windll.kernel32 if sys.platform == "win32" else None
 
     def open_and_wait(self) -> bool:
@@ -191,8 +193,12 @@ class WindowsNamedPipePcap:
     def write_bredr_pkt(self, p: dict) -> None:
         if not self.connected:
             return
-        ts_sec = int(p["ts_ns"] // 1_000_000_000)
-        ts_nsec = int(p["ts_ns"] % 1_000_000_000)
+        if self._ts0_ns is None:
+            self._ts0_ns = int(p["ts_ns"])
+            self._epoch0_ns = time.time_ns()
+        abs_ns = int(self._epoch0_ns) + max(0, int(p["ts_ns"]) - int(self._ts0_ns))
+        ts_sec = (abs_ns // 1_000_000_000) & 0xFFFFFFFF
+        ts_nsec = int(abs_ns % 1_000_000_000)
         rf_ch = max(0, min(78, int(p["rf_ch"])))
         sig_pwr = max(-128, min(127, int(p["rssi_dbm"])))
         noise_pwr = max(-128, min(127, int(p["noise_dbm"])))
@@ -343,6 +349,8 @@ class LiveStreamFramer:
                 "sres_hex": "",
                 "en_hex": "",
                 "sc_hint": False,
+                "sc_host_req": None,
+                "sc_host_res": None,
                 "enc_mode_req_ts": 0,
                 "enc_mode_acc_ts": 0,
                 "ready": False,
@@ -350,10 +358,18 @@ class LiveStreamFramer:
                 "conn_count": 0,
             },
         )
-        if op == 127 and len(body) >= 12 and body[1] in (3, 4) and body[2] == 2:
-            # LMP_features_req_ext / res_ext page 2: bit 3 (0x08) = Secure Connections (Controller)
-            if body[4] & 0x08:
+        if op == 127 and len(body) >= 12 and body[1] in (3, 4) and body[2] == 1:
+            # LMP_features_req_ext (3) / res_ext (4) page 1: bit 3 (0x08) = Secure Connections (Host Support)
+            # Per BT Core Spec, SC mutual authentication (2x LMP_au_rand) is only active when BOTH Hosts support SC.
+            sc_host = bool(body[4] & 0x08)
+            if body[1] == 3:
+                st["sc_host_req"] = sc_host
+            else:
+                st["sc_host_res"] = sc_host
+            if st["sc_host_req"] is True and st["sc_host_res"] is True:
                 st["sc_hint"] = True
+            elif st["sc_host_req"] is False or st["sc_host_res"] is False:
+                st["sc_hint"] = False
         elif op == 3 and len(body) >= 2 and body[1] == 15:
             st["enc_mode_acc_ts"] = ts_ns
         elif op == 11 and len(body) >= 17:
@@ -728,6 +744,7 @@ def run_receiver(args: argparse.Namespace) -> int:
     if not raw_out_base.is_absolute():
         raw_out_base = SCRIPT_DIR / raw_out_base
     capture_start_tm = time.localtime()
+    capture_start_epoch_ns = time.time_ns()
     ts_dir_managed = (
         save_to_disk
         and not getattr(args, "no_timestamp", False)
@@ -1557,7 +1574,7 @@ def run_receiver(args: argparse.Namespace) -> int:
                 **roles,
             )
 
-        n_w = write_wireshark_bredr_pcap(br_pkts, br_pcap)
+        n_w = write_wireshark_bredr_pcap(br_pkts, br_pcap, start_epoch_ns=capture_start_epoch_ns)
         n_e = write_hybrid(br_pkts, br_bttrp)
         raw_roles = {"pair_addrs": (pair_bd_a, pair_bd_b)} if pair_arg else {"slave_addr": slave_addr}
         n_eraw = write_ellisys_bredr_bttrp(
@@ -1648,14 +1665,21 @@ def run_receiver(args: argparse.Namespace) -> int:
         ble_bttrp = out_base.parent / f"{out_base.name}_ble.bttrp"
         ble_pcap = out_base.parent / f"{out_base.name}_ble.pcap"
         write_ellisys_bttrp(all_air, ble_bttrp, include_crc_fail=False)
-        write_wireshark_pcap(all_air, ble_pcap, include_crc_fail=True)
+        write_wireshark_pcap(all_air, ble_pcap, include_crc_fail=True, start_epoch_ns=capture_start_epoch_ns)
         print(f"  -> Ellisys LE v1.1: {ble_bttrp}")
         print(f"  -> Wireshark DLT=256: {ble_pcap}")
         if conns and conn_air:
             c_bttrp = out_base.parent / f"{out_base.name}_ble_conn_only.bttrp"
             c_pcap = out_base.parent / f"{out_base.name}_ble_conn_only.pcap"
             n_cbt = write_ellisys_bttrp(conn_air, c_bttrp, include_crc_fail=False)
-            n_cpc = write_wireshark_pcap(conn_air, c_pcap, include_crc_fail=True)
+            c_offset_ns = (
+                max(0, min(p.timestamp_ns for p in conn_air) - min(p.timestamp_ns for p in all_air))
+                if all_air else 0
+            )
+            n_cpc = write_wireshark_pcap(
+                conn_air, c_pcap, include_crc_fail=True,
+                start_epoch_ns=capture_start_epoch_ns + c_offset_ns,
+            )
             print(f"  -> Ellisys LE Conn-Only ({n_cbt} pkts): {c_bttrp}  <-- 推荐直接拖进 Ellisys!")
             print(f"  -> Wireshark LE Conn-Only ({n_cpc} pkts): {c_pcap}")
 
