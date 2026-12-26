@@ -103,7 +103,7 @@ module bt_sniffer_48ch_engine (
     wire        cfg_hop_sweep_en, cfg_hop_drift_lock_en, cfg_hop_holdoff_en, cfg_hop_target_only;
     wire [2:0]  cfg_hop_force_prof;
     wire [7:0]  cfg_hop_blank_us, cfg_hop_lead_us;
-    wire [27:0] cfg_hop_uap_lap;
+    wire [31:0] cfg_hop_uap_lap;
     wire [15:0] cfg_hop_lo_p0, cfg_hop_lo_p1;
     wire [6:0]  cfg_hop_p0_hyst_max, cfg_hop_p1_hyst_min;
     wire [15:0] cfg_hop_sweep_dwell_ms;
@@ -480,7 +480,7 @@ module bt_sniffer_48ch_engine (
         .cfg_hop_force_prof     (cfg_hop_force_prof),
         .cfg_hop_blank_us       (cfg_hop_blank_us),
         .cfg_hop_lead_us        (cfg_hop_lead_us),
-        .cfg_hop_uap_lap        (cfg_hop_uap_lap),
+        .cfg_hop_uap_lap        (cfg_hop_uap_lap[27:0]),
         .cfg_hop_lo_p0          (cfg_hop_lo_p0),
         .cfg_hop_lo_p1          (cfg_hop_lo_p1),
         .cfg_hop_p0_hyst_max    (cfg_hop_p0_hyst_max),
@@ -792,6 +792,9 @@ module bt_sniffer_48ch_engine (
         .cfg_target_lap          (cfg_hop_uap_lap[23:0]),
         .cfg_pair_only           (cfg_pair_only),
         .cfg_id_fast_end_en      (cfg_id_fast_end_en),
+        .hop_locked              (stat_hop_locked),
+        .hop_cur_clk6            (stat_hop_cur_clk27[5:0]),
+        .hop_uap                 (cfg_hop_uap_lap[31:24]),
         .br_target_capturing     (br_target_capturing),
         .br_target_ac_pulse      (br_target_ac_pulse),
         .br_target_rf_ch         (br_target_rf_ch),

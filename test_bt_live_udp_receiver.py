@@ -159,7 +159,7 @@ class CaptureTests(unittest.TestCase):
                 self.assertEqual(cmds.count("PAIR 0"), 2)
                 mode = next(i for i, c in enumerate(cmds) if c.startswith("MODE "))
                 self.assertLess(cmds.index("PAIR 0"), mode)
-                self.assertLess(mode, cmds.index(f"PAIR {int(scope != 'all')} 112233 445566"))
+                self.assertLess(mode, cmds.index(f"PAIR {int(scope != 'all')} 112233 445566 01 02"))
                 self.assertEqual(cmds[-2:], ["HOP STOP", "PAIR 0"])
 
     def test_nonpair_startup_and_pre_pair_firmware(self):
@@ -517,6 +517,14 @@ class CaptureTests(unittest.TestCase):
         bs1, bns1, _, _ = struct.unpack("<IIII", raw_ble[40 + bincl0 : 56 + bincl0])
         self.assertEqual((bs0, bns0), (expected_sec, 250_000_000))
         self.assertEqual((bs1, bns1), (expected_sec + 2, 375_000_000))
+
+    def test_pair_sends_uaps_and_hop_auto_toggle(self):
+        with patch.object(rx, "parse_dualmode_stream", return_value=([], b"")):
+            cmds_on, _ = self.capture([datagram(0, frame(A, 1))], pair=PAIR)
+            cmds_off, _ = self.capture([datagram(0, frame(A, 1))], pair=PAIR, no_fw_auto=True)
+        self.assertIn(f"PAIR 1 {A:06X} {B:06X} 01 02", cmds_on)
+        self.assertIn("HOP AUTO 1", cmds_on)
+        self.assertIn("HOP AUTO 0", cmds_off)
 
 
 if __name__ == "__main__":

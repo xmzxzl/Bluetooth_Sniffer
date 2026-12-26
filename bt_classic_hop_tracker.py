@@ -1127,12 +1127,19 @@ class ClassicHopTrackSession:
         self.pair_uap_b: Optional[int] = None
         self.pair_laps: Tuple[int, ...] = ()
         self.peer_clkn_map: Dict[int, Tuple[int, int]] = {}
+        self.peer_drift_rate_ns_s: Dict[int, float] = {}
+        self._peer_wide_cand: Optional[Tuple[int, int, int]] = None  # (lap, extra, ts_ns)
         self.clock_history: Dict[int, List[Tuple[int, int, int]]] = {}
         self._page_clock_hints: Dict[int, Tuple[int, int]] = {}
         self._pending_switch: Optional[_PendingSwitch] = None
         self._rswitch_fhs_hint: Optional[Tuple[int, int, int, int]] = None  # (m_lap, clk27_1, ts_ns, new_lt)
         self._pending_afh: Optional[Tuple[int, bool, int]] = None
         self._exact_afh_guard_until_clk: Optional[int] = None
+        self._known_afh_maps: Dict[int, List[int]] = {}
+        self._last_even_slot_ch: Tuple[int, int] = (-1, -1)
+        self._same_ch_pair_streak: int = 0
+        self._fw_last_track_lap: int = -1
+        self._fw_last_track_ts_ns: int = 0
         self._last_fast_basic_ts_ns: int = 0
         self._pair_id_ts: List[int] = []
 
@@ -1285,6 +1292,7 @@ class ClassicHopTrackSession:
         self._reset_pc_drift()
         self.rescan_count += 1
         self._pair_id_ts.clear()
+        self._peer_wide_cand = None
         for lp in self.pair_laps:
             self.pair_raw_frames[lp] = []
             self._pair_lt_probe[lp] = []
@@ -1295,6 +1303,193 @@ class ClassicHopTrackSession:
             return [pcmd]
         self.state = "RESCANNING"
         return ["HOP RESCAN 200"]
+
+    def _remember_afh_map(self, lap: Optional[int], amap: int) -> None:
+        if lap is None:
+            return
+        ucnt = bin(int(amap) & FULL_AFH_MAP).count("1")
+        if not (20 <= ucnt <= 78):
+            return
+        lp = lap & 0xFFFFFF
+        lst = self._known_afh_maps.setdefault(lp, [])
+        val = int(amap) & FULL_AFH_MAP
+        if val in lst:
+            lst.remove(val)
+        lst.insert(0, val)
+        if len(lst) > 6:
+            del lst[6:]
+
+    def on_fw_event(self, evt_line: str, now_wall: Optional[float] = None) -> None:
+        """
+        Sync PC tracker state with an asynchronous Zynq PS autonomous hop event:
+          - EVT HOP TRACK <LAP> <UAP> <CLK27> <TS_NS> <AFH_EN> <MAP_HEX> <METHOD>
+          - EVT HOP AFH <EN> <MAP_HEX> <INST_OR_NOW>
+          - EVT HOP PAGE <UL_A> <UL_B>
+        """
+        if now_wall is None:
+            now_wall = time.monotonic()
+        parts = evt_line.strip().split()
+        if len(parts) < 3 or parts[0] != "EVT" or parts[1] != "HOP":
+            return
+        kind = parts[2]
+        if kind == "TRACK" and len(parts) >= 9:
+            try:
+                lap = int(parts[3], 16) & 0xFFFFFF
+                uap = int(parts[4], 16) & 0xFF
+                clk27 = int(parts[5], 16) & CLK27_MASK
+                ts_ns = int(parts[6], 10)
+                afh_en = bool(int(parts[7], 10))
+                amap = int.from_bytes(bytes.fromhex(parts[8][:20]), "little") & FULL_AFH_MAP
+                method = parts[9] if len(parts) >= 10 else "FW_FHS"
+            except Exception:
+                return
+            self.state = "TRACKING"
+            self.target_lap = lap
+            self.known_uap = uap
+            self.uap_by_lap[lap] = uap
+            self.awaiting_reconnect = False
+            self.lock = {
+                "method": f"FW_{method}",
+                "lap": lap,
+                "uap": uap,
+                "clk27_1": clk27,
+                "ts_anchor_ns": ts_ns,
+                "afh_en": afh_en,
+                "afh_map": amap,
+                "hits": 1,
+                "total": 1,
+                "confidence": 1.0,
+            }
+            if afh_en:
+                self._remember_afh_map(lap, amap)
+            self._record_anchor(lap, uap, clk27, ts_ns)
+            self.lock_wall_t = now_wall
+            self.last_target_pkt_wall_t = now_wall
+            self.last_target_pkt_ts_ns = ts_ns
+            self._fw_last_track_lap = lap
+            self._fw_last_track_ts_ns = ts_ns
+            # Cancel any stale background solver / pending commands so PC never overwrites PS's fresh lock
+            with self._solve_lock:
+                self._solve_gen += 1
+                self._pending_cmds.clear()
+            self.raw_frames.clear()
+            self._pending_afh = None
+            self._exact_afh_guard_until_clk = None
+            self._rswitch_fhs_hint = None
+            self.hit_window.clear()
+            self.post_miss_obs.clear()
+            self.track_recent_obs.clear()
+            self._afh_obs_since_change.clear()
+            self._same_ch_pair_streak = 0
+            self._last_even_slot_ch = (-1, -1)
+        elif kind == "AFH" and len(parts) >= 6:
+            try:
+                afh_en = bool(int(parts[3], 10))
+                amap = int.from_bytes(bytes.fromhex(parts[4][:20]), "little") & FULL_AFH_MAP
+                inst_s = parts[5].upper()
+            except Exception:
+                return
+            if self.lock is None:
+                return
+            if afh_en:
+                self._remember_afh_map(self.target_lap, amap)
+            if inst_s == "NOW":
+                self.lock["afh_en"] = afh_en
+                self.lock["afh_map"] = amap
+                self.lock["method"] = f"AFH({bin(amap).count('1')}ch)" if afh_en else "BASIC79"
+                self.hit_window.clear()
+                self.post_miss_obs.clear()
+                self._same_ch_pair_streak = 0
+                self._silent_refine_fails = 0
+                self.lock_wall_t = now_wall
+            else:
+                try:
+                    inst = int(inst_s, 16) & CLK27_MASK
+                except Exception:
+                    return
+                self._pending_afh = (inst, afh_en, amap)
+                self._exact_afh_guard_until_clk = (inst + 1600) & CLK27_MASK
+        elif kind == "PAGE":
+            self.state = "PAGE_WATCH"
+            self.awaiting_reconnect = True
+            self.lock = None
+            self._pending_afh = None
+            self._exact_afh_guard_until_clk = None
+            self._rswitch_fhs_hint = None
+            self.hit_window.clear()
+            self.post_miss_obs.clear()
+            self.track_recent_obs.clear()
+            self._same_ch_pair_streak = 0
+            self._last_even_slot_ch = (-1, -1)
+            self._peer_wide_cand = None
+
+    def _try_instant_cached_afh_lock(self, now_wall: float) -> Optional[List[str]]:
+        """
+        Zero-latency (<0.1 ms) recovery when an already-known Master switches to a
+        previously seen AFH map after a missed initial LMP_set_AFH (e.g. right after
+        Role Switch). Preserves any pending future LMP_set_AFH instant in PL hardware.
+        """
+        if self.lock is None or self.target_lap is None or self.lock.get("afh_en"):
+            return None
+        cached = self._known_afh_maps.get(self.target_lap)
+        if not cached:
+            return None
+        src_obs = self.track_recent_obs
+        if len(src_obs) < 4:
+            return None
+        by_slot: Dict[int, int] = {}
+        for s_off, rf_ch in list(src_obs)[-24:]:
+            by_slot[int(s_off)] = int(rf_ch)
+        eval_even = list(by_slot.items())[-12:]
+        n_ev = len(eval_even)
+        if n_ev < 4:
+            return None
+        uap = self.lock["uap"]
+        c0 = self.lock["clk27_1"]
+        uap_lap = ((uap & 0x0F) << 24) | self.target_lap
+        b79_hits = sum(
+            1 for s_off, rf_ch in eval_even
+            if bt_hop_connection(uap_lap, (c0 + s_off) & CLK27_MASK, afh_en=False) == rf_ch
+        )
+        best_map: Optional[int] = None
+        best_hits = -1
+        for cmap in cached:
+            chits = sum(
+                1 for s_off, rf_ch in eval_even
+                if bt_hop_connection(uap_lap, (c0 + s_off) & CLK27_MASK, afh_en=True, afh_map=cmap) == rf_ch
+            )
+            if chits > best_hits:
+                best_hits = chits
+                best_map = cmap
+        min_margin = 1 if self._same_ch_pair_streak >= 2 else 2
+        if (
+            best_map is not None
+            and best_hits >= max(4, n_ev - 1)
+            and best_hits >= b79_hits + min_margin
+        ):
+            ucnt = bin(best_map).count("1")
+            self.lock["afh_en"] = True
+            self.lock["afh_map"] = best_map
+            self.lock["method"] = f"AFH({ucnt}ch)"
+            self._afh_obs_since_change = deque(eval_even, maxlen=320)
+            self._next_afh_polish_n = 110
+            self.hit_window.clear()
+            self.post_miss_obs.clear()
+            self._silent_refine_fails = 0
+            self._same_ch_pair_streak = 0
+            self.lock_wall_t = now_wall
+            if self.verbose:
+                print(
+                    f"[HOP-AFH-INSTANT] Cached AFH map locked (0 ms blackout!): "
+                    f"LAP=0x{self.target_lap:06X} -> AFH({ucnt}ch) Match={best_hits}/{n_ev} "
+                    f"(vs Basic79 {b79_hits}/{n_ev})"
+                )
+            out = [f"HOP AFH 1 {afh_map_to_hex(best_map)}"]
+            if self._pending_afh is not None:
+                p_inst, p_en, p_map = self._pending_afh
+                out.append(f"HOP AFH {1 if p_en else 0} {afh_map_to_hex(p_map)} {p_inst:07X}")
+            return out
+        return None
 
     def _try_silent_afh_refine(self, now_wall: Optional[float] = None) -> Optional[str]:
         """Re-infer encrypted AFH channel map in-place using known CLK27 (0 ms blackout)."""
@@ -1330,6 +1525,7 @@ class ClassicHopTrackSession:
             self.lock["afh_en"] = True
             self.lock["afh_map"] = amap
             self.lock["method"] = f"AFH({ucnt}ch)"
+            self._remember_afh_map(self.target_lap, amap)
             self._afh_obs_since_change = deque(eval_even, maxlen=320)
             self._next_afh_polish_n = 110
             self.hit_window.clear()
@@ -1425,7 +1621,10 @@ class ClassicHopTrackSession:
             if info is None or ref_ts <= 0 or ref_ts < info[1]:
                 return 0, 0, 0
             c_anc, t_anc = info
-            dt_slots = int(round((ref_ts - t_anc) / float(BT_SLOT_NS)))
+            dt_ns = ref_ts - t_anc
+            rate = self.peer_drift_rate_ns_s.get(lp, 0.0)
+            eff_dt_ns = dt_ns - rate * (dt_ns * 1e-9)
+            dt_slots = int(round(eff_dt_ns / float(BT_SLOT_NS)))
             clk_est = (c_anc + dt_slots) & CLK27_MASK
             return 1, (clk_est >> 11) & 0x1F, clk_est & 0x7FF
 
@@ -1453,6 +1652,7 @@ class ClassicHopTrackSession:
             self._pending_afh = None
             self._exact_afh_guard_until_clk = None
             self._last_fast_basic_ts_ns = 0
+            self._peer_wide_cand = None
             self.lock["afh_en"] = False
             self.lock["afh_map"] = FULL_AFH_MAP
             self.hit_window.clear()
@@ -1599,7 +1799,7 @@ class ClassicHopTrackSession:
     def _observe_pair_lmp(self, dec: dict, pkt_clk: int, slot_off: int, ts_ns: int) -> None:
         pdu = _extract_lmp_body(dec)
         lt = dec.get("hdr18", 0) & 7
-        if pdu is None or not dec.get("hec_ok") or not 1 <= lt <= 6:
+        if pdu is None or not dec.get("hec_ok") or not 1 <= lt <= 7:
             return
         opcode, body = pdu
         tid = body[0] & 1
@@ -1676,24 +1876,52 @@ class ClassicHopTrackSession:
                 new_lt = hint[3]
         if anchor is None or uap is None or ts_ns <= anchor[1]:
             return None
-        clk = (anchor[0] + round((ts_ns - anchor[1]) / BT_SLOT_NS)) & CLK27_MASK
-        # A role-switch FHS omits CLK1 and the new Central's slot phase.
-        for extra in ((0, 1, 2) if new_lt is not None else (0,)):
+        dt_ns = ts_ns - anchor[1]
+        if new_lt is not None:
+            clk = (anchor[0] + round(dt_ns / BT_SLOT_NS)) & CLK27_MASK
+            # A role-switch FHS omits CLK1 and the new Central's slot phase.
+            extras = (0, 1, 2)
+        else:
+            rate_ns_s = self.peer_drift_rate_ns_s.get(lap, 0.0)
+            eff_dt_ns = dt_ns - rate_ns_s * (dt_ns * 1e-9)
+            clk = (anchor[0] + round(eff_dt_ns / BT_SLOT_NS)) & CLK27_MASK
+            # Cover crystal drift up to +/-250 ppm (0.4 slots/s), capped at +/-32 slots.
+            max_off = min(32, 2 + int(math.ceil(dt_ns * 4e-10)))
+            extras_list = [0]
+            for d in range(1, max_off + 1):
+                extras_list.append(d)
+                extras_list.append(-d)
+            extras = tuple(extras_list)
+        for extra in extras:
             candidate = (clk + extra) & CLK27_MASK
             if bt_hop_connection(((uap & 15) << 24) | lap, candidate) != fr.get("rf_ch"):
                 continue
             seed = candidate & 63
             dec = decode_pfbr_frame(fr, self.uap_by_lap, clk_lock_by_lap={lap: (uap, seed, ts_ns)})
             lt = dec.get("hdr18", 0) & 7
-            lt_ok = (lt == new_lt and 1 <= lt <= 7) if new_lt is not None else (1 <= lt <= 6)
+            lt_ok = (lt == new_lt and 1 <= lt <= 7) if new_lt is not None else (1 <= lt <= 7)
             if (not dec.get("hec_ok") or dec.get("clk6_1") != seed or dec.get("pkt_type_id") == 2
                     or not lt_ok):
                 continue
+            if new_lt is None and (abs(extra) > 2 or lt == 7):
+                prev = self._peer_wide_cand
+                if prev is not None and prev[0] == lap and prev[1] == extra and 0 < (ts_ns - prev[2]) <= 200_000_000:
+                    self._peer_wide_cand = None
+                    return self._lock_basic("BASIC79", lap, uap, candidate, ts_ns)
+                self._peer_wide_cand = (lap, extra, ts_ns)
+                return None
+            self._peer_wide_cand = None
             return self._lock_basic("RSWITCH" if (switching or new_lt is not None) else "BASIC79", lap, uap, candidate, ts_ns)
         return None
 
     def _try_instant_fhs_lock(self, fr: dict, lap: int) -> Optional[List[str]]:
         """None = not FHS; [] = consumed FHS without committing a new lock."""
+        if (
+            self._fw_last_track_lap >= 0
+            and self.state == "TRACKING"
+            and abs(int(fr["ts_ns"]) - self._fw_last_track_ts_ns) < 50_000_000
+        ):
+            return []
         pay = fr.get("pay_bytes", b"")
         if len(pay) < 30:
             return None
@@ -1802,6 +2030,7 @@ class ClassicHopTrackSession:
             self._pending_afh = None
             self._exact_afh_guard_until_clk = None
             self._last_fast_basic_ts_ns = 0
+            self._peer_wide_cand = None
             self.raw_frames = []
             for lp in self.pair_laps:
                 self.pair_raw_frames[lp] = []
@@ -2035,7 +2264,7 @@ class ClassicHopTrackSession:
             clk_lock = {self.target_lap: (uap, c0 & 0x3F, t0_eff)}
             hdec = decode_pfbr_frame(hdr_fr, self.uap_by_lap, clk_lock_by_lap=clk_lock)
             if (not hdec.get("hec_ok") or hdec.get("pkt_type_id") == 2
-                    or (self.pair_laps and not 1 <= (hdec.get("hdr18", 0) & 7) <= 6)):
+                    or (self.pair_laps and not 1 <= (hdec.get("hdr18", 0) & 7) <= 7)):
                 return cmds
             ts_gap_s = (
                 (ts_ns - self.last_target_pkt_ts_ns) / 1e9
@@ -2093,7 +2322,9 @@ class ClassicHopTrackSession:
                     est_rate = (self._pc_drift_ns - self._pc_drift_init_val) / (
                         (ts_ns - self._pc_drift_init_ts_ns) / 1e9
                     )
-                    self._pc_drift_rate_ns_s = max(-60000.0, min(60000.0, est_rate))
+                    self._pc_drift_rate_ns_s = max(-250000.0, min(250000.0, est_rate))
+                    if self.target_lap is not None:
+                        self.peer_drift_rate_ns_s[self.target_lap] = self._pc_drift_rate_ns_s
             elif dt_prev_s >= 5.0 and delta in (1, 63) and abs(meas_drift - pred) <= 950_000.0:
                 slot_off = adj_off
                 self._pc_drift_ns = meas_drift
@@ -2133,6 +2364,7 @@ class ClassicHopTrackSession:
             else:
                 self.track_misses += 1
             if (pkt_clk & 1) == 0:
+                self._last_even_slot_ch = (pkt_clk, int(fr["rf_ch"]))
                 self.hit_window.append(1 if is_hit else 0)
                 self.track_recent_obs.append((slot_off, int(fr["rf_ch"])))
                 if self.lock.get("afh_en"):
@@ -2141,6 +2373,12 @@ class ClassicHopTrackSession:
                     self.post_miss_obs.append((slot_off, int(fr["rf_ch"])))
                 if len(self.hit_window) >= 16 and sum(list(self.hit_window)[-16:]) >= 14:
                     self.post_miss_obs.clear()
+            else:
+                if self._last_even_slot_ch[0] >= 0 and ((pkt_clk - self._last_even_slot_ch[0]) & CLK27_MASK) == 1:
+                    if int(fr["rf_ch"]) == self._last_even_slot_ch[1]:
+                        self._same_ch_pair_streak += 1
+                    else:
+                        self._same_ch_pair_streak = 0
 
             if hdec.get("pkt_type_id") in (0x3, 0x4) and len(fr.get("pay_bytes", b"")) >= 8:
                 dec = decode_pfbr_frame(fr, self.uap_by_lap, clk_lock_by_lap=clk_lock)
@@ -2149,23 +2387,45 @@ class ClassicHopTrackSession:
                 afh_upd = parse_lmp_set_afh(dec)
                 if afh_upd is not None:
                     inst = afh_upd["afh_instant"] & 0x07FFFFFF
-                    if ((pkt_clk - inst) & 0x07FFFFFF) < 0x04000000:
-                        self.lock["afh_en"] = afh_upd["afh_en"]
-                        self.lock["afh_map"] = afh_upd["afh_map"]
-                        self._pending_afh = None
-                        self._exact_afh_guard_until_clk = (pkt_clk + 1600) & 0x07FFFFFF
-                    else:
-                        self._pending_afh = (inst, afh_upd["afh_en"], afh_upd["afh_map"])
-                        self._exact_afh_guard_until_clk = (inst + 1600) & 0x07FFFFFF
-                    self.hit_window.clear()
-                    self.post_miss_obs.clear()
-                    self._afh_obs_since_change.clear()
-                    self._next_afh_polish_n = 0
-                    self._silent_refine_fails = 0
-                    cmds.append(
-                        f"HOP AFH {1 if afh_upd['afh_en'] else 0} {afh_upd['afh_map_hex']} "
-                        f"{afh_upd['afh_instant']:07X}"
-                    )
+                    delta_inst = (inst - pkt_clk) & 0x07FFFFFF
+                    if delta_inst >= 0x04000000:
+                        delta_inst -= 0x08000000
+                    nch_upd = bin(afh_upd["afh_map"] & FULL_AFH_MAP).count("1")
+                    # Reject encrypted-ciphertext false CRC-16 hits with bogus instants (e.g. hours away)
+                    if -64 <= delta_inst <= 3200 and ((not afh_upd["afh_en"]) or (20 <= nch_upd <= 79)):
+                        if afh_upd["afh_en"]:
+                            self._remember_afh_map(self.target_lap, afh_upd["afh_map"])
+                        # Skip duplicate HOP AFH if PS firmware already armed the exact same pending instant/map
+                        if (
+                            self._pending_afh is not None
+                            and self._pending_afh == (inst, afh_upd["afh_en"], afh_upd["afh_map"])
+                        ):
+                            return cmds
+                        if delta_inst <= 0:
+                            self.lock["afh_en"] = afh_upd["afh_en"]
+                            self.lock["afh_map"] = afh_upd["afh_map"]
+                            self._pending_afh = None
+                            self._exact_afh_guard_until_clk = (pkt_clk + 1600) & 0x07FFFFFF
+                        else:
+                            self._pending_afh = (inst, afh_upd["afh_en"], afh_upd["afh_map"])
+                            self._exact_afh_guard_until_clk = (inst + 1600) & 0x07FFFFFF
+                        self.hit_window.clear()
+                        self.post_miss_obs.clear()
+                        self._afh_obs_since_change.clear()
+                        self._next_afh_polish_n = 0
+                        self._silent_refine_fails = 0
+                        cmds.append(
+                            f"HOP AFH {1 if afh_upd['afh_en'] else 0} {afh_upd['afh_map_hex']} "
+                            f"{afh_upd['afh_instant']:07X}"
+                        )
+                        return cmds
+            if (
+                not self.lock.get("afh_en")
+                and (self._same_ch_pair_streak >= 2 or len(self.post_miss_obs) >= 4)
+            ):
+                fast_cmds = self._try_instant_cached_afh_lock(now_wall)
+                if fast_cmds is not None:
+                    cmds.extend(fast_cmds)
                     return cmds
             polish_cmd = self._try_afh_polish(now_wall)
             if polish_cmd is not None:

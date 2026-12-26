@@ -1040,15 +1040,15 @@ int main(void)
 #ifndef SNF5_USE_ETH_LIVE
 #define SNF5_USE_ETH_LIVE 1
 #endif
-	if (sniffer_s5_init(2422U, 200, 1, 1, 0, 4) == 0) {
+	if (sniffer_s5_init(2422U, 280, 1, 1, 0, 4) == 0) {
 	    /* Calibrate AD9361 RX Fast-Lock 2-profile plan (48 MSPS: 2422 / 2462 MHz) */
 	    pfb_hop_init(ad9361_phy, PFB_HOP_PLAN_48CH);
-	    /* Default MGC 50 dB: ~45+ dB simultaneous Master/Slave near-far dynamic range with 0 TDD AGC lag */
-	    if (pfb_hop_set_rx_gain(0U, 50, 1U) == 0) {
+	    /* Default MGC 54 dB (+4 dB weak-peer headroom; ENV_THRESH=280 + PL 2x dynamic noise end-thr) */
+	    if (pfb_hop_set_rx_gain(0U, 54, 1U) == 0) {
 	        uint8_t gm = 0U;
 	        int32_t gdb = 0;
 	        if (pfb_hop_get_rx_gain(&gm, &gdb) == 0) {
-	            printf("[SNF10] AD9361 RX Gain armed: mode=%u (0=MGC,1=FAST_AGC,2=SLOW_AGC) gain=%ld dB, ENV_THRESH=200\r\n",
+	            printf("[SNF10] AD9361 RX Gain armed: mode=%u (0=MGC,1=FAST_AGC,2=SLOW_AGC) gain=%ld dB, ENV_THRESH=280\r\n",
 	                   (unsigned)gm, (long)gdb);
 	        }
 	    }

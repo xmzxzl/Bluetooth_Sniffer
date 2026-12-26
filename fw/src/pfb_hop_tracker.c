@@ -5,6 +5,7 @@
  *   Hopping Tracker (Stage 5D).
  ******************************************************************************/
 #include "pfb_hop_tracker.h"
+#include "pfb_bt_fast_decode.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -217,11 +218,216 @@ static struct {
     uint32_t              track_ch_hits;
     uint32_t              sync_adjusts;
 
-    /* Split-safe DMA header accumulator */
+    /* Split-safe DMA header & fast-decode payload accumulator */
     uint8_t               hdr_buf[32];
     uint32_t              hdr_pos;
     uint32_t              skip_bytes;
+    uint8_t               pay_buf[1408];
+    uint32_t              pay_pos;
+    uint32_t              pay_need;
+    uint32_t              pay_raw_len;
+    uint8_t               pay_active;
+
+    /* Autonomous PS fast-reaction hop state */
+    uint8_t               auto_hop_en;
+    uint8_t               pair_uap_a;
+    uint8_t               pair_uap_b;
+    uint8_t               pair_uap_a_valid;
+    uint8_t               pair_uap_b_valid;
+    uint32_t              page_dwell_ms;
+    uint64_t              last_target_rx_ns;
+    pfb_hop_evt_cb_t      evt_cb;
+    void                 *evt_user;
+
+    /* Cached AFH maps per peer (0=A, 1=B; up to 4 maps each) */
+    uint8_t               afh_cache[2][4][10];
+    uint8_t               afh_cache_cnt[2];
+
+    /* Same-channel AFH activation detector & recent even-slot ring */
+    uint32_t              last_even_clk;
+    uint8_t               last_even_ch;
+    uint8_t               last_even_valid;
+    uint8_t               same_ch_streak;
+    uint32_t              recent_even_clk[12];
+    uint8_t               recent_even_ch[12];
+    uint8_t               recent_even_n;
+    uint8_t               recent_even_wr;
+
+    /* Pending Role-Switch FHS hint (snaps exact CLK1 + slot phase on 1st new-Master pkt) */
+    uint8_t               rsw_hint_valid;
+    uint32_t              rsw_hint_lap;
+    uint8_t               rsw_hint_uap;
+    uint32_t              rsw_hint_clk27_1;
+    uint64_t              rsw_hint_ts_ns;
+    uint8_t               rsw_hint_lt;
+
+    /* Paging ID burst preempt detector (catches peer-LAP Paging while tracking TWS/idle link) */
+    uint64_t              page_id_win_ns;
+    uint8_t               page_id_cnt;
+
+    /* Per-peer 28-bit CLKN anchors & measured crystal PPM (0=A, 1=B) */
+    uint8_t               peer_clk_valid[2];
+    uint32_t              peer_clk27_anchor[2];
+    uint64_t              peer_ts_anchor_ns[2];
+    int16_t               peer_ppm_q12[2];
+
+    /* 2-packet confirmation for wide-drift (> +/-2 slots) PAGE_WATCH BASIC-79 relock */
+    uint8_t               pw_wide_valid;
+    uint8_t               pw_wide_pidx;
+    int8_t                pw_wide_off;
+    uint64_t              pw_wide_ts_ns;
 } s_hop;
+
+static void hop_emit_evt(const char *line)
+{
+    if (s_hop.evt_cb && line) {
+        s_hop.evt_cb(line, s_hop.evt_user);
+    }
+}
+
+static void hop_format_map_hex(const uint8_t map10[10], char out21[21])
+{
+    static const char k_hex[] = "0123456789ABCDEF";
+    int i;
+    for (i = 0; i < 10; i++) {
+        out21[i * 2]     = k_hex[(map10[i] >> 4) & 0x0FU];
+        out21[i * 2 + 1] = k_hex[map10[i] & 0x0FU];
+    }
+    out21[20] = '\0';
+}
+
+static int hop_peer_index(uint32_t lap)
+{
+    uint32_t l24 = lap & 0xFFFFFFU;
+    if (s_hop.pair_lap_a != 0U && l24 == s_hop.pair_lap_a) {
+        return 0;
+    }
+    if (s_hop.pair_lap_b != 0U && l24 == s_hop.pair_lap_b) {
+        return 1;
+    }
+    return -1;
+}
+
+static void hop_remember_afh_map(uint32_t lap, const uint8_t map10[10])
+{
+    uint8_t bank[79];
+    uint8_t cnt;
+    int pidx = hop_peer_index(lap);
+    uint8_t i, n;
+    if (pidx < 0 || !map10) {
+        return;
+    }
+    cnt = pfb_hop_build_used_bank(map10, bank);
+    if (cnt < 20U || cnt > 78U) {
+        return;
+    }
+    n = s_hop.afh_cache_cnt[pidx];
+    for (i = 0U; i < n; i++) {
+        if (memcmp(s_hop.afh_cache[pidx][i], map10, 10U) == 0) {
+            if (i > 0U) {
+                uint8_t tmp[10];
+                memcpy(tmp, s_hop.afh_cache[pidx][i], 10U);
+                memmove(&s_hop.afh_cache[pidx][1], &s_hop.afh_cache[pidx][0], (size_t)i * 10U);
+                memcpy(s_hop.afh_cache[pidx][0], tmp, 10U);
+            }
+            return;
+        }
+    }
+    if (n < 4U) {
+        if (n > 0U) {
+            memmove(&s_hop.afh_cache[pidx][1], &s_hop.afh_cache[pidx][0], (size_t)n * 10U);
+        }
+        s_hop.afh_cache_cnt[pidx] = (uint8_t)(n + 1U);
+    } else {
+        memmove(&s_hop.afh_cache[pidx][1], &s_hop.afh_cache[pidx][0], 30U);
+    }
+    memcpy(s_hop.afh_cache[pidx][0], map10, 10U);
+    s_hop.afh_cache[pidx][0][9] &= 0x7FU;
+}
+
+static void hop_reset_auto_obs(void)
+{
+    s_hop.last_even_valid = 0U;
+    s_hop.same_ch_streak  = 0U;
+    s_hop.recent_even_n   = 0U;
+    s_hop.recent_even_wr  = 0U;
+    s_hop.page_id_win_ns  = 0ULL;
+    s_hop.page_id_cnt     = 0U;
+    s_hop.pw_wide_valid   = 0U;
+}
+
+static uint32_t hop_predict_peer_clk(int pidx, uint64_t now_ns)
+{
+    uint64_t dt_ns;
+    int64_t  corr_ns;
+    int64_t  eff_ns;
+    uint64_t dt_slots;
+    if (pidx < 0 || pidx > 1 || !s_hop.peer_clk_valid[pidx] || now_ns < s_hop.peer_ts_anchor_ns[pidx]) {
+        return 0U;
+    }
+    dt_ns = now_ns - s_hop.peer_ts_anchor_ns[pidx];
+    /* stat_ppm_q12 < 0 means peer crystal is faster than local clock -> peer advances MORE slots */
+    corr_ns = ((int64_t)(dt_ns / 1000ULL) * (-(int64_t)s_hop.peer_ppm_q12[pidx])) / 320000LL;
+    eff_ns  = (int64_t)dt_ns + corr_ns;
+    if (eff_ns < 0LL) {
+        eff_ns = 0LL;
+    }
+    dt_slots = ((uint64_t)eff_ns + (BT_SLOT_NS / 2ULL)) / BT_SLOT_NS;
+    return (s_hop.peer_clk27_anchor[pidx] + (uint32_t)dt_slots) & 0x07FFFFFFU;
+}
+
+static void hop_snapshot_active_ppm(void)
+{
+#ifndef PFB_HOP_HOST_TEST
+    if (s_hop.mode == PFB_HOP_MODE_TRACK && s_hop.pl_hw && sniffer_s5_has_snf10_dsp()) {
+        int pidx = hop_peer_index(s_hop.target_lap);
+        if (pidx >= 0) {
+            uint32_t dstat = sniffer_s5_get_dsp_stat();
+            int16_t  ppm   = (int16_t)(dstat & 0xFFFFU);
+            if (ppm != 0 && ppm >= -32000 && ppm <= 32000) {
+                s_hop.peer_ppm_q12[pidx] = ppm;
+            }
+        }
+    }
+#endif
+}
+
+static void hop_auto_enter_page_watch(uint64_t now_ns)
+{
+    uint32_t ul_a = s_hop.page_uap_lap_a
+                  ? s_hop.page_uap_lap_a
+                  : ((((uint32_t)s_hop.pair_uap_a & 0x0FU) << 24) | s_hop.pair_lap_a);
+    uint32_t ul_b = s_hop.page_uap_lap_b
+                  ? s_hop.page_uap_lap_b
+                  : ((((uint32_t)s_hop.pair_uap_b & 0x0FU) << 24) | s_hop.pair_lap_b);
+    uint32_t dw   = s_hop.page_dwell_ms ? s_hop.page_dwell_ms : 5U;
+    uint8_t  hd   = s_hop.page_hold_ms  ? s_hop.page_hold_ms  : 25U;
+    uint8_t  va = 0U, ca = 0U, vb = 0U, cb = 0U;
+    uint16_t pa = 0U, pb = 0U;
+    char evt[96];
+
+    hop_snapshot_active_ppm();
+
+    if (s_hop.peer_clk_valid[0] && now_ns >= s_hop.peer_ts_anchor_ns[0]) {
+        uint32_t clk_est = hop_predict_peer_clk(0, now_ns);
+        va = 1U;
+        ca = (uint8_t)((clk_est >> 11) & 0x1FU);
+        pa = (uint16_t)(clk_est & 0x7FFU);
+    }
+    if (s_hop.peer_clk_valid[1] && now_ns >= s_hop.peer_ts_anchor_ns[1]) {
+        uint32_t clk_est = hop_predict_peer_clk(1, now_ns);
+        vb = 1U;
+        cb = (uint8_t)((clk_est >> 11) & 0x1FU);
+        pb = (uint16_t)(clk_est & 0x7FFU);
+    }
+
+    s_hop.rsw_hint_valid = 0U;
+    pfb_hop_start_page_watch_ex(ul_a, ul_b, va, ca, vb, cb, dw, hd, pa, pb);
+    snprintf(evt, sizeof(evt), "EVT HOP PAGE %07lX %07lX",
+             (unsigned long)(ul_a & 0x0FFFFFFFUL),
+             (unsigned long)(ul_b & 0x0FFFFFFFUL));
+    hop_emit_evt(evt);
+}
 
 static inline uint32_t rd_u32_le_c(const uint8_t *p)
 {
@@ -519,6 +725,12 @@ void pfb_hop_set_pair_scope(uint8_t pair_only, uint32_t lap_a, uint32_t lap_b)
         pl_save_pair_state();
     }
 #endif
+    if ((lap_a & 0xFFFFFFU) != s_hop.pair_lap_a || (lap_b & 0xFFFFFFU) != s_hop.pair_lap_b) {
+        s_hop.peer_clk_valid[0] = 0U;
+        s_hop.peer_clk_valid[1] = 0U;
+        s_hop.peer_ppm_q12[0]   = 0;
+        s_hop.peer_ppm_q12[1]   = 0;
+    }
     s_hop.pair_only  = pair_only ? 1U : 0U;
     s_hop.pair_lap_a = lap_a & 0xFFFFFFU;
     s_hop.pair_lap_b = lap_b & 0xFFFFFFU;
@@ -628,17 +840,21 @@ void pfb_hop_start_page_watch_ex(uint32_t uap_lap_a, uint32_t uap_lap_b,
     if (hold_ms == 0U) {
         hold_ms = 25U;
     }
+    hop_snapshot_active_ppm();
     s_hop.pair_lap_a     = lap_a;
     s_hop.pair_lap_b     = lap_b;
     s_hop.page_uap_lap_a = uap_lap_a & 0x0FFFFFFFU;
     s_hop.page_uap_lap_b = uap_lap_b & 0x0FFFFFFFU;
+    s_hop.page_dwell_ms  = dwell_ms;
     s_hop.page_hold_ms   = hold_ms;
     s_hop.target_lap     = lap_a;
     s_hop.target_uap     = (uint8_t)((uap_lap_a >> 24) & 0x0FU);
     s_hop.uap_lap        = s_hop.page_uap_lap_a;
     s_hop.sweep_dwell_ns = dwell_ms * 1000000ULL;
     s_hop.sweep_last_ns  = 0ULL;
+    s_hop.afh_pending    = 0U;
     s_hop.mode           = PFB_HOP_MODE_PAGE_WATCH;
+    hop_reset_auto_obs();
 
     if (s_hop.pl_hw) {
 #ifndef PFB_HOP_HOST_TEST
@@ -690,11 +906,20 @@ void pfb_hop_start_track_ex(uint32_t lap,
     if (!s_hop.initialized) {
         return;
     }
+    hop_snapshot_active_ppm();
     s_hop.target_lap      = lap & 0xFFFFFFU;
     s_hop.target_uap      = uap;
     s_hop.uap_lap         = (((uint32_t)(uap & 0x0FU)) << 24) | s_hop.target_lap;
     s_hop.clk27_anchor    = clk27_1 & 0x07FFFFFFU;
     s_hop.ts_anchor_ns    = ts_anchor_ns;
+    {
+        int pidx = hop_peer_index(s_hop.target_lap);
+        if (pidx >= 0 && ts_anchor_ns > 0ULL) {
+            s_hop.peer_clk_valid[pidx]    = 1U;
+            s_hop.peer_clk27_anchor[pidx] = s_hop.clk27_anchor;
+            s_hop.peer_ts_anchor_ns[pidx] = ts_anchor_ns;
+        }
+    }
     s_hop.last_sched_slot = 0xFFFFFFFFU;
     s_hop.focus_target    = focus_target ? 1U : 0U;
 
@@ -707,6 +932,11 @@ void pfb_hop_start_track_ex(uint32_t lap,
     }
     s_hop.used_cnt = pfb_hop_build_used_bank(s_hop.afh_map, s_hop.used_bank);
     s_hop.afh_pending     = 0U;
+    if (s_hop.afh_en) {
+        hop_remember_afh_map(s_hop.target_lap, s_hop.afh_map);
+    }
+    s_hop.last_target_rx_ns = ts_anchor_ns;
+    hop_reset_auto_obs();
 
     s_hop.hop_switches    = 0U;
     s_hop.hop_stays       = 0U;
@@ -726,7 +956,7 @@ void pfb_hop_start_track_ex(uint32_t lap,
         } else {
             sniffer_s5_set_br_lap(2U, s_hop.target_lap, 1U);
         }
-        Xil_Out32(PFB_SNIFFER_BASEADDR + SNF7_REG_HOP_UAP_LAP, s_hop.uap_lap);
+        Xil_Out32(PFB_SNIFFER_BASEADDR + SNF7_REG_HOP_UAP_LAP, (((uint32_t)uap) << 24) | s_hop.target_lap);
         pl_write_afh_map(SNF7_REG_HOP_AFH_MAP0, s_hop.afh_map, s_hop.used_cnt);
         Xil_Out32(PFB_SNIFFER_BASEADDR + SNF7_REG_HOP_ANCHOR_TS_LO, (uint32_t)(ts_anchor_ns & 0xFFFFFFFFULL));
         Xil_Out32(PFB_SNIFFER_BASEADDR + SNF7_REG_HOP_ANCHOR_TS_HI, (uint32_t)(ts_anchor_ns >> 32));
@@ -772,6 +1002,9 @@ void pfb_hop_update_afh(uint8_t afh_en,
         if (afh_map) {
             memcpy(s_hop.afh_map, afh_map, 10U);
             s_hop.used_cnt = pfb_hop_build_used_bank(s_hop.afh_map, s_hop.used_bank);
+            if (s_hop.afh_en) {
+                hop_remember_afh_map(s_hop.target_lap, s_hop.afh_map);
+            }
         }
         s_hop.afh_pending = 0U;
         if (s_hop.pl_hw) {
@@ -786,6 +1019,9 @@ void pfb_hop_update_afh(uint8_t afh_en,
         s_hop.afh_pend_en = afh_en ? 1U : 0U;
         if (afh_map) {
             memcpy(s_hop.afh_pend_map, afh_map, 10U);
+            if (s_hop.afh_pend_en) {
+                hop_remember_afh_map(s_hop.target_lap, s_hop.afh_pend_map);
+            }
         }
         s_hop.afh_instant = instant_clk27_1 & 0x07FFFFFFU;
         s_hop.afh_pending = 1U;
@@ -830,7 +1066,34 @@ void pfb_hop_stop(void)
 
 void pfb_hop_service(uint64_t now_ns)
 {
-    if (!s_hop.initialized || s_hop.pl_hw) {
+    if (!s_hop.initialized) {
+        return;
+    }
+
+    /* Autonomous PS fast-hop housekeeping (runs in BOTH PL-HW and SW modes):
+     * 1) Keep software mirror of pending AFH instant synced with PL hardware.
+     * 2) 2500 ms silence disconnect detector -> auto return to PAGE_WATCH. */
+    if (s_hop.mode == PFB_HOP_MODE_TRACK && s_hop.pl_hw) {
+        if (s_hop.afh_pending && now_ns >= s_hop.ts_anchor_ns) {
+            uint32_t slot_num = (uint32_t)((now_ns - s_hop.ts_anchor_ns) / BT_SLOT_NS);
+            uint32_t cur_clk  = (s_hop.clk27_anchor + slot_num) & 0x07FFFFFFU;
+            int32_t  diff     = (int32_t)((cur_clk - s_hop.afh_instant) & 0x07FFFFFFU);
+            if (diff >= 0 && diff < 0x04000000) {
+                s_hop.afh_en = s_hop.afh_pend_en;
+                memcpy(s_hop.afh_map, s_hop.afh_pend_map, 10U);
+                s_hop.used_cnt = pfb_hop_build_used_bank(s_hop.afh_map, s_hop.used_bank);
+                s_hop.afh_pending = 0U;
+            }
+        }
+        if (s_hop.auto_hop_en && s_hop.pair_lap_a != 0U && s_hop.pair_lap_b != 0U &&
+            s_hop.last_target_rx_ns > 0ULL && now_ns > s_hop.last_target_rx_ns &&
+            (now_ns - s_hop.last_target_rx_ns) >= 2500000000ULL) {
+            hop_auto_enter_page_watch(now_ns);
+        }
+        return;
+    }
+
+    if (s_hop.pl_hw) {
         return;
     }
 
@@ -931,15 +1194,400 @@ static void hop_process_pfbr_header(const uint8_t hdr[32])
     }
 }
 
+static void hop_try_cached_afh_lock(void)
+{
+    int pidx;
+    uint8_t n_ev, i, c_idx;
+    uint8_t b79_hits = 0U;
+    uint8_t best_hits = 0U;
+    int best_idx = -1;
+    uint8_t min_margin;
+
+    if (!s_hop.auto_hop_en || s_hop.mode != PFB_HOP_MODE_TRACK || s_hop.afh_en) {
+        return;
+    }
+    pidx = hop_peer_index(s_hop.target_lap);
+    if (pidx < 0 || s_hop.afh_cache_cnt[pidx] == 0U) {
+        return;
+    }
+    n_ev = s_hop.recent_even_n;
+    if (n_ev < 4U) {
+        return;
+    }
+    for (i = 0U; i < n_ev; i++) {
+        uint8_t b79 = bt_hop_connection_c(s_hop.uap_lap, s_hop.recent_even_clk[i],
+                                          0U, NULL, NULL, 0U);
+        if (b79 == s_hop.recent_even_ch[i]) {
+            b79_hits++;
+        }
+    }
+    for (c_idx = 0U; c_idx < s_hop.afh_cache_cnt[pidx]; c_idx++) {
+        uint8_t bank[79];
+        uint8_t ucnt = pfb_hop_build_used_bank(s_hop.afh_cache[pidx][c_idx], bank);
+        uint8_t hits = 0U;
+        for (i = 0U; i < n_ev; i++) {
+            uint8_t ch = bt_hop_connection_c(s_hop.uap_lap, s_hop.recent_even_clk[i],
+                                             1U, s_hop.afh_cache[pidx][c_idx], bank, ucnt);
+            if (ch == s_hop.recent_even_ch[i]) {
+                hits++;
+            }
+        }
+        if (hits > best_hits) {
+            best_hits = hits;
+            best_idx = (int)c_idx;
+        }
+    }
+    min_margin = (s_hop.same_ch_streak >= 2U) ? 1U : 2U;
+    if (best_idx >= 0 && best_hits >= 4U && best_hits >= (uint8_t)(n_ev - 1U) &&
+        best_hits >= (uint8_t)(b79_hits + min_margin)) {
+        uint8_t had_pend = s_hop.afh_pending;
+        uint8_t pend_en = s_hop.afh_pend_en;
+        uint8_t pend_map[10];
+        uint32_t pend_inst = s_hop.afh_instant;
+        uint8_t chosen[10];
+        char hex_now[21];
+        char evt[96];
+
+        memcpy(chosen, s_hop.afh_cache[pidx][best_idx], 10U);
+        if (had_pend) {
+            memcpy(pend_map, s_hop.afh_pend_map, 10U);
+        }
+        pfb_hop_update_afh(1U, chosen, 0U, 0U);
+        hop_reset_auto_obs();
+        hop_format_map_hex(chosen, hex_now);
+        snprintf(evt, sizeof(evt), "EVT HOP AFH 1 %s NOW", hex_now);
+        hop_emit_evt(evt);
+        if (had_pend) {
+            char hex_p[21];
+            pfb_hop_update_afh(pend_en, pend_map, 1U, pend_inst);
+            hop_format_map_hex(pend_map, hex_p);
+            snprintf(evt, sizeof(evt), "EVT HOP AFH %u %s %07lX",
+                     pend_en ? 1U : 0U, hex_p, (unsigned long)(pend_inst & 0x07FFFFFFUL));
+            hop_emit_evt(evt);
+        }
+    }
+}
+
+static void hop_auto_on_pfbr_frame(const uint8_t hdr[32],
+                                   const uint8_t *pay,
+                                   uint32_t pay_len)
+{
+    uint32_t pkt_lap   = (uint32_t)hdr[24]
+                       | ((uint32_t)hdr[25] << 8)
+                       | ((uint32_t)hdr[26] << 16);
+    uint8_t  pkt_rf_ch = hdr[6] & 0x7FU;
+    uint64_t pkt_ts_ns = rd_u64_le_c(hdr + 8);
+    int      pidx      = hop_peer_index(pkt_lap);
+    uint8_t  pkt_uap   = 0U;
+    uint8_t  uap_ok    = 0U;
+    uint8_t  has_clk   = 0U;
+    uint32_t pkt_clk   = 0U;
+    pfb_fast_result_t dec;
+
+    if (!s_hop.auto_hop_en || pidx < 0) {
+        return;
+    }
+
+    /* 1) Check pending Role-Switch FHS hint: snap exact CLK[27:1] (+0/+1/+2) & slot phase
+     *    on the very first packet from the new Master (eliminates FHS omitted-CLK1 error!). */
+    if (s_hop.rsw_hint_valid) {
+        if (pkt_ts_ns < s_hop.rsw_hint_ts_ns || (pkt_ts_ns - s_hop.rsw_hint_ts_ns) > 60000000ULL) {
+            s_hop.rsw_hint_valid = 0U;
+        } else if (pkt_lap == s_hop.rsw_hint_lap && pkt_ts_ns > s_hop.rsw_hint_ts_ns) {
+            uint32_t el_slots = (uint32_t)(((pkt_ts_ns - s_hop.rsw_hint_ts_ns) + (BT_SLOT_NS / 2ULL)) / BT_SLOT_NS);
+            uint32_t base_clk = (s_hop.rsw_hint_clk27_1 + el_slots) & 0x07FFFFFFU;
+            uint32_t uap_lap_n = (((uint32_t)(s_hop.rsw_hint_uap & 0x0FU)) << 24) | s_hop.rsw_hint_lap;
+            uint32_t extra;
+            for (extra = 0U; extra <= 2U; extra++) {
+                uint32_t cand = (base_clk + extra) & 0x07FFFFFFU;
+                uint8_t exp_ch = bt_hop_connection_c(uap_lap_n, cand, 0U, NULL, NULL, 0U);
+                if (exp_ch == pkt_rf_ch) {
+                    uint8_t full_map[10];
+                    char evt[128];
+                    memset(full_map, 0xFF, sizeof(full_map));
+                    full_map[9] &= 0x7FU;
+                    s_hop.rsw_hint_valid = 0U;
+                    pfb_hop_start_track_ex(s_hop.rsw_hint_lap, s_hop.rsw_hint_uap, cand,
+                                           pkt_ts_ns, 0U, full_map, 1U);
+                    snprintf(evt, sizeof(evt),
+                             "EVT HOP TRACK %06lX %02X %07lX %llu 0 FFFFFFFFFFFFFFFFFF7F RSWITCH",
+                             (unsigned long)(s_hop.rsw_hint_lap & 0xFFFFFFUL),
+                             (unsigned)s_hop.rsw_hint_uap,
+                             (unsigned long)(cand & 0x07FFFFFFUL),
+                             (unsigned long long)pkt_ts_ns);
+                    hop_emit_evt(evt);
+                    break;
+                }
+            }
+        }
+    }
+
+    /* 2) Paging ID burst preempt: active ACL links NEVER emit pay_len==0 ID frames.
+     *    Require BOTH >= 300 ms after track anchor AND >= 600 ms silence on target_lap
+     *    non-ID traffic (above 494 ms Sniff interval so TWS secondary-earbud Paging
+     *    during Sniff sleep never preempts an active phone-to-earbud ACL link!). */
+    if (pay_len == 0U && s_hop.mode == PFB_HOP_MODE_TRACK &&
+        s_hop.pair_lap_a != 0U && s_hop.pair_lap_b != 0U &&
+        pkt_ts_ns > s_hop.ts_anchor_ns &&
+        (pkt_ts_ns - s_hop.ts_anchor_ns) >= 300000000ULL &&
+        (s_hop.last_target_rx_ns == 0ULL ||
+         (pkt_ts_ns >= s_hop.last_target_rx_ns &&
+          (pkt_ts_ns - s_hop.last_target_rx_ns) >= 600000000ULL))) {
+        if (s_hop.page_id_win_ns == 0ULL || pkt_ts_ns < s_hop.page_id_win_ns ||
+            (pkt_ts_ns - s_hop.page_id_win_ns) > 100000000ULL) {
+            s_hop.page_id_win_ns = pkt_ts_ns;
+            s_hop.page_id_cnt    = 1U;
+        } else if (s_hop.page_id_cnt < 255U) {
+            s_hop.page_id_cnt++;
+        }
+        if (s_hop.page_id_cnt >= 6U) {
+            hop_auto_enter_page_watch(pkt_ts_ns);
+            return;
+        }
+    }
+
+    if (pidx == 0 && s_hop.pair_uap_a_valid) {
+        pkt_uap = s_hop.pair_uap_a;
+        uap_ok  = 1U;
+    } else if (pidx == 1 && s_hop.pair_uap_b_valid) {
+        pkt_uap = s_hop.pair_uap_b;
+        uap_ok  = 1U;
+    } else if (s_hop.mode == PFB_HOP_MODE_TRACK && pkt_lap == s_hop.target_lap) {
+        pkt_uap = s_hop.target_uap;
+        uap_ok  = 1U;
+    }
+
+    if (pay_len > 0U && s_hop.mode == PFB_HOP_MODE_TRACK && pkt_lap == s_hop.target_lap) {
+        s_hop.last_target_rx_ns = pkt_ts_ns;
+        if (pkt_ts_ns >= s_hop.ts_anchor_ns) {
+            uint64_t delta   = pkt_ts_ns - s_hop.ts_anchor_ns;
+            uint32_t slot_no = (uint32_t)((delta + (BT_SLOT_NS / 2ULL)) / BT_SLOT_NS);
+            pkt_clk = (s_hop.clk27_anchor + slot_no) & 0x07FFFFFFU;
+            has_clk = 1U;
+
+            if ((pkt_clk & 1U) == 0U) {
+                s_hop.last_even_clk   = pkt_clk;
+                s_hop.last_even_ch    = pkt_rf_ch;
+                s_hop.last_even_valid = 1U;
+                s_hop.recent_even_clk[s_hop.recent_even_wr] = pkt_clk;
+                s_hop.recent_even_ch[s_hop.recent_even_wr]  = pkt_rf_ch;
+                s_hop.recent_even_wr = (uint8_t)((s_hop.recent_even_wr + 1U) % 12U);
+                if (s_hop.recent_even_n < 12U) {
+                    s_hop.recent_even_n++;
+                }
+            } else if (s_hop.last_even_valid &&
+                       (((pkt_clk - s_hop.last_even_clk) & 0x07FFFFFFU) == 1U)) {
+                if (pkt_rf_ch == s_hop.last_even_ch) {
+                    if (s_hop.same_ch_streak < 255U) {
+                        s_hop.same_ch_streak++;
+                    }
+                } else {
+                    s_hop.same_ch_streak = 0U;
+                }
+            }
+            if (!s_hop.afh_en && (s_hop.same_ch_streak >= 2U || s_hop.recent_even_n >= 4U)) {
+                hop_try_cached_afh_lock();
+            }
+        }
+    }
+
+    if (!uap_ok || !pay || pay_len < 8U) {
+        return;
+    }
+
+    if (pay_len >= 38U &&
+        pfb_bt_fast_decode_pfbr(hdr, pay, pay_len, pkt_uap,
+                                has_clk, (uint8_t)(pkt_clk & 0x3FU),
+                                s_hop.pair_lap_a, s_hop.pair_lap_b, &dec)) {
+        /* Handled below */
+    } else {
+        dec.type = PFB_FAST_NONE;
+    }
+
+    /* 3) PAGE_WATCH fast BASIC-79 relock from known peer CLKN (e.g. if Page FHS was missed):
+     *    Uses PPM-compensated extrapolation + dynamic +/-250 ppm window (<= +/-32 slots).
+     *    |off| <= 2 locks on 1st packet (Ch + HEC + LT=1..6); |off| > 2 confirms on 2nd packet. */
+    if (dec.type == PFB_FAST_NONE &&
+        s_hop.mode == PFB_HOP_MODE_PAGE_WATCH &&
+        s_hop.peer_clk_valid[pidx] &&
+        pkt_ts_ns > s_hop.peer_ts_anchor_ns[pidx]) {
+        uint64_t dt_ms    = (pkt_ts_ns - s_hop.peer_ts_anchor_ns[pidx]) / 1000000ULL;
+        int      max_off  = 2 + (int)(dt_ms / 2500ULL); /* 250 ppm = 0.4 slots/s */
+        uint32_t base_clk = hop_predict_peer_clk(pidx, pkt_ts_ns);
+        uint32_t uap_lap_p = (((uint32_t)(pkt_uap & 0x0FU)) << 24) | pkt_lap;
+        int      k;
+        if (max_off > 32) {
+            max_off = 32;
+        }
+        for (k = 0; k <= max_off * 2; k++) {
+            int off = (k == 0) ? 0 : ((k & 1) ? ((k + 1) / 2) : -(k / 2));
+            uint32_t cand = (uint32_t)(((int32_t)base_clk + off) & 0x07FFFFFF);
+            uint8_t  lt = 0U, ptype = 0U;
+            if (bt_hop_connection_c(uap_lap_p, cand, 0U, NULL, NULL, 0U) != pkt_rf_ch) {
+                continue;
+            }
+            if (!pfb_bt_fast_check_hdr_clk6(pay, pay_len, pkt_uap, (uint8_t)(cand & 0x3FU), &lt, &ptype)) {
+                continue;
+            }
+            if (ptype == 0x2U || lt < 1U || lt > 7U) {
+                continue;
+            }
+            if (off >= -2 && off <= 2 && lt != 7U) {
+                uint8_t full_map[10];
+                char evt[128];
+                memset(full_map, 0xFF, sizeof(full_map));
+                full_map[9] &= 0x7FU;
+                s_hop.pw_wide_valid = 0U;
+                pfb_hop_start_track_ex(pkt_lap, pkt_uap, cand, pkt_ts_ns, 0U, full_map, 1U);
+                snprintf(evt, sizeof(evt),
+                         "EVT HOP TRACK %06lX %02X %07lX %llu 0 FFFFFFFFFFFFFFFFFF7F BASIC79",
+                         (unsigned long)(pkt_lap & 0xFFFFFFUL),
+                         (unsigned)pkt_uap,
+                         (unsigned long)(cand & 0x07FFFFFFUL),
+                         (unsigned long long)pkt_ts_ns);
+                hop_emit_evt(evt);
+                return;
+            } else {
+                if (s_hop.pw_wide_valid &&
+                    s_hop.pw_wide_pidx == (uint8_t)pidx &&
+                    s_hop.pw_wide_off == (int8_t)off &&
+                    pkt_ts_ns > s_hop.pw_wide_ts_ns &&
+                    (pkt_ts_ns - s_hop.pw_wide_ts_ns) <= 200000000ULL) {
+                    uint8_t full_map[10];
+                    char evt[128];
+                    memset(full_map, 0xFF, sizeof(full_map));
+                    full_map[9] &= 0x7FU;
+                    s_hop.pw_wide_valid = 0U;
+                    pfb_hop_start_track_ex(pkt_lap, pkt_uap, cand, pkt_ts_ns, 0U, full_map, 1U);
+                    snprintf(evt, sizeof(evt),
+                             "EVT HOP TRACK %06lX %02X %07lX %llu 0 FFFFFFFFFFFFFFFFFF7F BASIC79",
+                             (unsigned long)(pkt_lap & 0xFFFFFFUL),
+                             (unsigned)pkt_uap,
+                             (unsigned long)(cand & 0x07FFFFFFUL),
+                             (unsigned long long)pkt_ts_ns);
+                    hop_emit_evt(evt);
+                    return;
+                }
+                s_hop.pw_wide_valid = 1U;
+                s_hop.pw_wide_pidx  = (uint8_t)pidx;
+                s_hop.pw_wide_off   = (int8_t)off;
+                s_hop.pw_wide_ts_ns = pkt_ts_ns;
+                return;
+            }
+        }
+        return;
+    }
+
+    if (dec.type == PFB_FAST_NONE) {
+        return;
+    }
+
+    if (dec.type == PFB_FAST_FHS) {
+        uint8_t full_map[10];
+        char evt[128];
+        /* Learn/refresh peer UAP directly from CRC-verified FHS */
+        if (dec.fhs_lap == s_hop.pair_lap_a) {
+            s_hop.pair_uap_a = dec.fhs_uap;
+            s_hop.pair_uap_a_valid = 1U;
+        } else if (dec.fhs_lap == s_hop.pair_lap_b) {
+            s_hop.pair_uap_b = dec.fhs_uap;
+            s_hop.pair_uap_b_valid = 1U;
+        }
+        /* Role-Switch FHS (hdr_lt_addr != 0): omits CLK1 & new Central slot phase.
+         * Arm rsw_hint so the very first packet on fhs_lap snaps exact CLK[27:1] (+0/+1/+2)! */
+        if (dec.hdr_lt_addr != 0U) {
+            s_hop.rsw_hint_valid   = 1U;
+            s_hop.rsw_hint_lap     = dec.fhs_lap;
+            s_hop.rsw_hint_uap     = dec.fhs_uap;
+            s_hop.rsw_hint_clk27_1 = dec.fhs_clk27_1;
+            s_hop.rsw_hint_ts_ns   = pkt_ts_ns;
+            s_hop.rsw_hint_lt      = dec.fhs_lt_addr;
+            return;
+        }
+        /* Page FHS (hdr_lt_addr == 0): deduplicate back-to-back FHS retransmission */
+        if (s_hop.mode == PFB_HOP_MODE_TRACK &&
+            dec.fhs_lap == s_hop.target_lap &&
+            pkt_ts_ns >= s_hop.ts_anchor_ns &&
+            (pkt_ts_ns - s_hop.ts_anchor_ns) < 15000000ULL) {
+            return;
+        }
+        memset(full_map, 0xFF, sizeof(full_map));
+        full_map[9] &= 0x7FU;
+        pfb_hop_start_track_ex(dec.fhs_lap, dec.fhs_uap, dec.fhs_clk27_1,
+                               pkt_ts_ns, 0U, full_map, 1U);
+        snprintf(evt, sizeof(evt),
+                 "EVT HOP TRACK %06lX %02X %07lX %llu 0 FFFFFFFFFFFFFFFFFF7F FHS",
+                 (unsigned long)(dec.fhs_lap & 0xFFFFFFUL),
+                 (unsigned)dec.fhs_uap,
+                 (unsigned long)(dec.fhs_clk27_1 & 0x07FFFFFFUL),
+                 (unsigned long long)pkt_ts_ns);
+        hop_emit_evt(evt);
+    } else if (dec.type == PFB_FAST_LMP_SET_AFH &&
+               s_hop.mode == PFB_HOP_MODE_TRACK &&
+               pkt_lap == s_hop.target_lap &&
+               has_clk) {
+        int32_t delta = (int32_t)((dec.afh_instant - pkt_clk) & 0x07FFFFFFU);
+        uint8_t bank[79];
+        uint8_t nch;
+        if (delta >= 0x04000000) {
+            delta -= 0x08000000;
+        }
+        nch = pfb_hop_build_used_bank(dec.afh_map, bank);
+        if (delta >= -64 && delta <= 3200 && (!dec.afh_en || (nch >= 20U && nch <= 79U))) {
+            char hex_m[21];
+            char evt[96];
+            uint8_t use_inst = (delta > 0) ? 1U : 0U;
+            /* Deduplicate repeated LMP_set_AFH retransmissions */
+            if (use_inst && s_hop.afh_pending &&
+                s_hop.afh_instant == dec.afh_instant &&
+                s_hop.afh_pend_en == (dec.afh_en ? 1U : 0U) &&
+                memcmp(s_hop.afh_pend_map, dec.afh_map, 10U) == 0) {
+                return;
+            }
+            pfb_hop_update_afh(dec.afh_en, dec.afh_map, use_inst, dec.afh_instant);
+            hop_format_map_hex(dec.afh_map, hex_m);
+            if (use_inst) {
+                snprintf(evt, sizeof(evt), "EVT HOP AFH %u %s %07lX",
+                         dec.afh_en ? 1U : 0U, hex_m,
+                         (unsigned long)(dec.afh_instant & 0x07FFFFFFUL));
+            } else {
+                snprintf(evt, sizeof(evt), "EVT HOP AFH %u %s NOW",
+                         dec.afh_en ? 1U : 0U, hex_m);
+            }
+            hop_emit_evt(evt);
+        }
+    }
+}
+
 void pfb_hop_on_dma_bytes(const uint8_t *buf, uint32_t len)
 {
     uint32_t pos = 0U;
 
-    if (!s_hop.initialized || s_hop.pl_hw || s_hop.mode != PFB_HOP_MODE_TRACK || !buf || len == 0U) {
+    if (!s_hop.initialized || !buf || len == 0U) {
+        return;
+    }
+    if (!s_hop.auto_hop_en && (s_hop.pl_hw || s_hop.mode != PFB_HOP_MODE_TRACK)) {
         return;
     }
 
     while (pos < len) {
+        if (s_hop.pay_active) {
+            uint32_t rem  = len - pos;
+            uint32_t need = s_hop.pay_need - s_hop.pay_pos;
+            uint32_t take = (rem < need) ? rem : need;
+            if (take > 0U) {
+                memcpy(s_hop.pay_buf + s_hop.pay_pos, buf + pos, take);
+                s_hop.pay_pos += take;
+                pos += take;
+            }
+            if (s_hop.pay_pos >= s_hop.pay_need) {
+                s_hop.pay_active = 0U;
+                hop_auto_on_pfbr_frame(s_hop.hdr_buf, s_hop.pay_buf, s_hop.pay_raw_len);
+                s_hop.hdr_pos = 0U;
+            }
+            continue;
+        }
+
         if (s_hop.skip_bytes > 0U) {
             uint32_t rem = len - pos;
             uint32_t take = (rem < s_hop.skip_bytes) ? rem : s_hop.skip_bytes;
@@ -962,10 +1610,29 @@ void pfb_hop_on_dma_bytes(const uint8_t *buf, uint32_t len)
             if (magic == PFBR_MAGIC_U32 || magic == PFBS_MAGIC_U32) {
                 uint16_t pay_len = (uint16_t)s_hop.hdr_buf[22]
                                  | ((uint16_t)(s_hop.hdr_buf[23] & 0x3FU) << 8);
+                uint32_t aligned = ((uint32_t)pay_len + 7U) & ~7U;
                 if (magic == PFBR_MAGIC_U32) {
-                    hop_process_pfbr_header(s_hop.hdr_buf);
+                    if (!s_hop.pl_hw && s_hop.mode == PFB_HOP_MODE_TRACK) {
+                        hop_process_pfbr_header(s_hop.hdr_buf);
+                    }
+                    if (s_hop.auto_hop_en) {
+                        uint32_t pkt_lap = (uint32_t)s_hop.hdr_buf[24]
+                                         | ((uint32_t)s_hop.hdr_buf[25] << 8)
+                                         | ((uint32_t)s_hop.hdr_buf[26] << 16);
+                        if (hop_peer_index(pkt_lap) >= 0) {
+                            if (pay_len >= 8U && aligned <= sizeof(s_hop.pay_buf)) {
+                                s_hop.pay_pos     = 0U;
+                                s_hop.pay_need    = aligned;
+                                s_hop.pay_raw_len = pay_len;
+                                s_hop.pay_active  = 1U;
+                                continue;
+                            } else {
+                                hop_auto_on_pfbr_frame(s_hop.hdr_buf, NULL, pay_len);
+                            }
+                        }
+                    }
                 }
-                s_hop.skip_bytes = ((uint32_t)pay_len + 7U) & ~7U;
+                s_hop.skip_bytes = aligned;
                 s_hop.hdr_pos    = 0U;
             } else {
                 /* Shift by 8 bytes to re-align on 64-bit DMA boundary */
@@ -974,6 +1641,43 @@ void pfb_hop_on_dma_bytes(const uint8_t *buf, uint32_t len)
             }
         }
     }
+}
+
+void pfb_hop_set_evt_cb(pfb_hop_evt_cb_t cb, void *user)
+{
+    s_hop.evt_cb   = cb;
+    s_hop.evt_user = user;
+}
+
+void pfb_hop_set_pair_uaps(uint8_t uap_a, uint8_t uap_b, uint8_t valid_a, uint8_t valid_b)
+{
+    s_hop.pair_uap_a       = uap_a;
+    s_hop.pair_uap_b       = uap_b;
+    s_hop.pair_uap_a_valid = valid_a ? 1U : 0U;
+    s_hop.pair_uap_b_valid = valid_b ? 1U : 0U;
+}
+
+void pfb_hop_set_auto_hop(uint8_t en)
+{
+    s_hop.auto_hop_en = en ? 1U : 0U;
+    s_hop.pay_active  = 0U;
+    hop_reset_auto_obs();
+}
+
+uint8_t pfb_hop_is_auto_enabled(void)
+{
+    return (s_hop.initialized && s_hop.auto_hop_en) ? 1U : 0U;
+}
+
+uint8_t pfb_hop_needs_dma_bytes(void)
+{
+    if (!s_hop.initialized) {
+        return 0U;
+    }
+    if (s_hop.auto_hop_en) {
+        return 1U;
+    }
+    return (!s_hop.pl_hw && s_hop.mode == PFB_HOP_MODE_TRACK) ? 1U : 0U;
 }
 
 uint8_t pfb_hop_is_active(void)

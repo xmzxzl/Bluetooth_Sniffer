@@ -113,7 +113,7 @@ module pfb_sniffer_ctrl_axilite #(
     output reg  [2:0]  cfg_hop_force_prof,
     output reg  [7:0]  cfg_hop_blank_us,
     output reg  [7:0]  cfg_hop_lead_us,
-    output reg  [27:0] cfg_hop_uap_lap,
+    output reg  [31:0] cfg_hop_uap_lap,
     output reg  [15:0] cfg_hop_lo_p0,
     output reg  [15:0] cfg_hop_lo_p1,
     output reg  [6:0]  cfg_hop_p0_hyst_max,
@@ -283,7 +283,7 @@ module pfb_sniffer_ctrl_axilite #(
             cfg_hop_force_prof     <= 3'd0;
             cfg_hop_blank_us       <= 8'd32;
             cfg_hop_lead_us        <= 8'd55;
-            cfg_hop_uap_lap        <= 28'd0;
+            cfg_hop_uap_lap        <= 32'd0;
             cfg_hop_lo_p0          <= 16'd2422;
             cfg_hop_lo_p1          <= 16'd2462;
             cfg_hop_p0_hyst_max    <= 7'd41;
@@ -431,7 +431,7 @@ module pfb_sniffer_ctrl_axilite #(
                         cfg_hop_blank_us      <= w_data_reg[23:16];
                         cfg_hop_lead_us       <= w_data_reg[31:24];
                     end
-                    7'h22: cfg_hop_uap_lap        <= w_data_reg[27:0];
+                    7'h22: cfg_hop_uap_lap        <= w_data_reg;
                     7'h23: begin
                         cfg_hop_lo_p0             <= w_data_reg[15:0];
                         cfg_hop_lo_p1             <= w_data_reg[31:16];
@@ -594,7 +594,7 @@ module pfb_sniffer_ctrl_axilite #(
                                            cfg_hop_target_only, cfg_hop_holdoff_en, cfg_hop_drift_lock_en,
                                            cfg_hop_sweep_en, cfg_hop_pin_shift, cfg_hop_afh_en,
                                            cfg_hop_pin_en, cfg_hop_en};
-                    7'h22: s_axi_rdata <= {4'd0, cfg_hop_uap_lap};
+                    7'h22: s_axi_rdata <= cfg_hop_uap_lap;
                     7'h23: s_axi_rdata <= {cfg_hop_lo_p1, cfg_hop_lo_p0};
                     7'h24: s_axi_rdata <= {cfg_hop_sweep_dwell_ms, 1'b0, cfg_hop_p1_hyst_min, 1'b0, cfg_hop_p0_hyst_max};
                     7'h25: s_axi_rdata <= {5'd0, cfg_anchor_clk27};

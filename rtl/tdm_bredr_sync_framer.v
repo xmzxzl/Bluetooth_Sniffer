@@ -62,6 +62,9 @@ module tdm_bredr_sync_framer #(
     input  wire        [23:0] cfg_target_lap,
     input  wire               cfg_pair_only,
     input  wire               cfg_id_fast_end_en,
+    input  wire               hop_locked,
+    input  wire        [5:0]  hop_cur_clk6,
+    input  wire        [7:0]  hop_uap,
     output reg                br_target_capturing,
     output reg                br_target_ac_pulse,
     output reg         [6:0]  br_target_rf_ch,
@@ -194,6 +197,59 @@ module tdm_bredr_sync_framer #(
             calc_bch34[31] = x[0] ^ x[2] ^ x[3] ^ x[4] ^ x[5] ^ x[7] ^ x[12] ^ x[13] ^ x[15] ^ x[17] ^ x[18] ^ x[22] ^ x[25] ^ x[26] ^ x[28];
             calc_bch34[32] = x[0] ^ x[1] ^ x[2] ^ x[5] ^ x[6] ^ x[7] ^ x[9] ^ x[11] ^ x[14] ^ x[18] ^ x[19] ^ x[20] ^ x[21] ^ x[22] ^ x[24] ^ x[27];
             calc_bch34[33] = x[1] ^ x[2] ^ x[3] ^ x[6] ^ x[7] ^ x[8] ^ x[10] ^ x[12] ^ x[15] ^ x[19] ^ x[20] ^ x[21] ^ x[22] ^ x[23] ^ x[25] ^ x[28];
+        end
+    endfunction
+
+    // Helper 4: Classic BT Header FEC-1/3 + Whitening + HEC CRC-8 (for exact NULL/POLL fast-end)
+    function [17:0] fec13_decode18;
+        input [53:0] raw54;
+        integer i;
+        reg a, b, c;
+        begin
+            for (i = 0; i < 18; i = i + 1) begin
+                a = raw54[3*i];
+                b = raw54[3*i + 1];
+                c = raw54[3*i + 2];
+                fec13_decode18[i] = (a & b) | (a & c) | (b & c);
+            end
+        end
+    endfunction
+
+    function [17:0] calc_bt_whiten18;
+        input [5:0] clk6;
+        reg [6:0] st;
+        reg       out_b;
+        reg [6:0] ns;
+        integer   i;
+        begin
+            st = {1'b1, clk6};
+            for (i = 0; i < 18; i = i + 1) begin
+                out_b = st[6];
+                calc_bt_whiten18[i] = out_b;
+                ns = {st[5:0], out_b};
+                if (out_b)
+                    ns[4] = ~ns[4];
+                st = ns;
+            end
+        end
+    endfunction
+
+    function [7:0] calc_bt_hec8;
+        input [9:0] hdr10;
+        input [7:0] uap;
+        reg [7:0] r;
+        reg       fb;
+        integer   i;
+        begin
+            r = uap;
+            for (i = 0; i < 10; i = i + 1) begin
+                fb = r[7] ^ hdr10[i];
+                r  = {r[6:0], 1'b0};
+                if (fb)
+                    r = r ^ 8'hA7;
+            end
+            for (i = 0; i < 8; i = i + 1)
+                calc_bt_hec8[i] = r[7 - i];
         end
     endfunction
 
@@ -468,9 +524,25 @@ module tdm_bredr_sync_framer #(
     wire [16:0]        s1_ref_env      = pkt_ref_env_mem[s1_ch_idx];
     wire [3:0]         s1_iq_shift     = iq_shift_mem[s1_ch_idx];
     wire [16:0]        s1_base_low_thr = (s1_edr_mode != 2'd0) ? {2'b00, cfg_env_thresh[16:2]} : {1'b0, cfg_env_thresh[16:1]};
-    wire [16:0]        s1_rel_low_thr  = {2'b00, s1_ref_env[16:2]};
-    wire               s1_env_is_low   = (s1_env < s1_base_low_thr) ||
+    wire [16:0]        s1_dyn_noise_thr= s1_noise[16] ? 17'h1FFFF : {s1_noise[15:0], 1'b0}; // 2x per-ch dynamic noise floor (+6 dB)
+    wire [16:0]        s1_eff_low_thr  = (s1_dyn_noise_thr > s1_base_low_thr) ? s1_dyn_noise_thr : s1_base_low_thr;
+    wire [16:0]        s1_rel_low_thr  = {2'b00, s1_ref_env[16:2]} + {3'b000, s1_ref_env[16:3]}; // 3/8 (-8.5 dB)
+    wire               s1_env_is_low   = (s1_env < s1_eff_low_thr) ||
                                          (cfg_rel_rssi_end_en && (s1_env < s1_rel_low_thr));
+
+    // Exact NULL/POLL (TYPE 0/1) header-end fast-terminate when PL hop tracker is locked:
+    // At byte_cnt == 8 (126 us), verify FEC-1/3 + de-whitened HEC against known CLK[6:1] & UAP.
+    // Prevents co-channel Wi-Fi interference from stretching 126 us NULL/POLL into multi-slot holdoff.
+    wire [13:0]        s1_bycnt        = byte_cnt_mem[s1_ch_idx];
+    wire [23:0]        s1_cap_lap      = lap_mem[s1_ch_idx];
+    wire [63:0]        s1_wasm         = word_asm_mem[s1_ch_idx];
+    wire [17:0]        s1_hdr18_w      = fec13_decode18(s1_wasm[57:4]);
+    wire [17:0]        s1_hdr18_u      = s1_hdr18_w ^ calc_bt_whiten18(hop_cur_clk6);
+    wire [7:0]         s1_hdr_hec_calc = calc_bt_hec8(s1_hdr18_u[9:0], hop_uap);
+    wire               s1_np_fast_end  = hop_locked && (s1_cap_lap == cfg_target_lap) &&
+                                         (s1_bycnt == 14'd8) &&
+                                         (s1_hdr_hec_calc == s1_hdr18_u[17:10]) &&
+                                         (s1_hdr18_u[6:4] == 3'b000);
 
     wire signed [15:0] s1_i_shifted = $signed(s1_i) >>> s1_iq_shift;
     wire signed [15:0] s1_q_shifted = $signed(s1_q) >>> s1_iq_shift;
@@ -505,6 +577,7 @@ module tdm_bredr_sync_framer #(
     reg               s2_capturing;
     reg [1:0]         s2_edr_mode;
     reg               s2_env_is_low;
+    reg               s2_np_fast_end;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -530,6 +603,7 @@ module tdm_bredr_sync_framer #(
             s2_capturing     <= 1'b0;
             s2_edr_mode      <= 2'd0;
             s2_env_is_low    <= 1'b0;
+            s2_np_fast_end   <= 1'b0;
         end else begin
             s2_valid         <= s1_valid;
             s2_ch_idx        <= s1_ch_idx;
@@ -555,6 +629,7 @@ module tdm_bredr_sync_framer #(
             s2_capturing     <= ch_capturing_mask[s1_ch_idx];
             s2_edr_mode      <= s1_edr_mode;
             s2_env_is_low    <= s1_env_is_low;
+            s2_np_fast_end   <= s1_np_fast_end;
         end
     end
 
@@ -593,22 +668,28 @@ module tdm_bredr_sync_framer #(
     wire [7:0]  commit_byte   = s2_phi8;
     wire        word_full_now = in_edr_iq ? (cur_bycnt[2:1] == 2'd3) : (cur_bycnt[2:0] == 3'd7);
 
-    // Low-envelope burst-end detector (32 samples = 16 us of continuous silence)
-    // Threshold comparison already evaluated in Stage 1 (s2_env_is_low)
-    wire [5:0]  next_lowenv  = s2_env_is_low ? ((cur_lowenv < 6'd32) ? (cur_lowenv + 6'd1) : 6'd32) : 6'd0;
-    wire        lowenv_hit32 = s2_env_is_low && (cur_lowenv[5] || (&cur_lowenv[4:0]));
+    // Low-envelope burst-end detector (32 samples = 16 us of silence)
+    // Threshold comparison already evaluated in Stage 1 (s2_env_is_low).
+    // Keep strict hard-reset during ID check (< early_min_by), and use leaky -2 decay
+    // after early_min_by so isolated co-channel Wi-Fi spikes cannot stall burst-end.
     wire [13:0] cur_max_last = (cur_edr_mode == 2'd2) ? (EDR_IQ_MAX_BYTES - 14'd2) :
                                (cur_edr_mode == 2'd1) ? (EDR_MAX_BYTES - 14'd1) :
                                                         (BR_MAX_BYTES - 14'd1);
     wire [13:0] early_min_by = (cur_edr_mode == 2'd2) ? 14'd24 :
                                (cur_edr_mode == 2'd1) ? 14'd16 : 14'd10;
+    wire [5:0]  lowenv_decay = (cur_bycnt >= early_min_by)
+                               ? ((cur_lowenv > 6'd2) ? (cur_lowenv - 6'd2) : 6'd0)
+                               : 6'd0;
+    wire [5:0]  next_lowenv  = s2_env_is_low ? ((cur_lowenv < 6'd32) ? (cur_lowenv + 6'd1) : 6'd32) : lowenv_decay;
+    wire        lowenv_hit32 = s2_env_is_low && (cur_lowenv[5] || (&cur_lowenv[4:0]));
     // One decision at the 32nd quiet sample (~16 us), never on AC alone.
     // Disabling fast-end changes DMA framing, not the Page Watch ID criterion.
     wire        id_confirm   = (cur_bycnt <= 14'd3) && s2_env_is_low && (cur_lowenv == 6'd31);
     wire        id_fast_end  = cfg_id_fast_end_en && id_confirm;
+    wire        np_fast_end  = s2_np_fast_end;
     wire        early_end    = (cur_bycnt >= early_min_by) && lowenv_hit32;
     wire        max_len_end  = byte_ready && (cur_bycnt == cur_max_last);
-    wire        pkt_done_now = s2_valid && (cur_st == ST_CAPTURE) && (id_fast_end || early_end || max_len_end);
+    wire        pkt_done_now = s2_valid && (cur_st == ST_CAPTURE) && (id_fast_end || np_fast_end || early_end || max_len_end);
 
     reg [63:0] next_wasm;
     always @(*) begin

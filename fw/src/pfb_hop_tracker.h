@@ -109,8 +109,16 @@ void    pfb_hop_on_dma_bytes(const uint8_t *buf, uint32_t len);
 /* State queries & telemetry */
 uint8_t pfb_hop_is_active(void);
 uint8_t pfb_hop_is_tracking(void);
+uint8_t pfb_hop_is_auto_enabled(void);
+uint8_t pfb_hop_needs_dma_bytes(void);
 void    pfb_hop_format_stat(char *out, uint32_t cap, uint64_t now_ns);
 void    pfb_hop_format_page_stat(char *out, uint32_t cap);
+
+/* Autonomous PS fast-reaction hop control (FHS / LMP_set_AFH / Cached AFH / Silence PAGE_WATCH) */
+typedef void (*pfb_hop_evt_cb_t)(const char *evt_line, void *user);
+void    pfb_hop_set_evt_cb(pfb_hop_evt_cb_t cb, void *user);
+void    pfb_hop_set_pair_uaps(uint8_t uap_a, uint8_t uap_b, uint8_t valid_a, uint8_t valid_b);
+void    pfb_hop_set_auto_hop(uint8_t en);
 
 /* AD9361 RX FIR runtime toggle/query for live A/B comparison */
 int32_t pfb_hop_set_rx_fir(uint8_t en);

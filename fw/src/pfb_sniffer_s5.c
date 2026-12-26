@@ -48,26 +48,38 @@ uint64_t bt_lap_to_sync_word(uint32_t lap)
     return ((x << 34) | rem) ^ pn64;
 }
 
+static uint32_t s_br_slot_lap[4];
+static uint8_t  s_br_slot_en[4];
+static uint8_t  s_br_slot_init[4];
+
 void sniffer_s5_set_br_lap(uint8_t slot, uint32_t lap, uint8_t enable)
 {
     uint32_t mask;
     uint64_t sw;
+    uint8_t  en = enable ? 1U : 0U;
     if (slot >= 4U) {
         return;
     }
     lap &= 0xFFFFFFU;
+    mask = snf5_rd(SNF5_REG_BR_ENABLE);
+    if (s_br_slot_init[slot] && s_br_slot_lap[slot] == lap &&
+        s_br_slot_en[slot] == en && (((mask >> slot) & 1U) == en)) {
+        return;
+    }
     sw = bt_lap_to_sync_word(lap);
     snf5_wr(SNF5_REG_BR_SW_LO(slot), (uint32_t)(sw & 0xFFFFFFFFULL));
     snf5_wr(SNF5_REG_BR_SW_HI(slot), (uint32_t)(sw >> 32));
     snf5_wr(SNF5_REG_BR_LAP(slot),   lap);
 
-    mask = snf5_rd(SNF5_REG_BR_ENABLE);
-    if (enable) {
+    if (en) {
         mask |= (1U << slot);
     } else {
         mask &= ~(1U << slot);
     }
     snf5_wr(SNF5_REG_BR_ENABLE, mask & 0x0FU);
+    s_br_slot_lap[slot]  = lap;
+    s_br_slot_en[slot]   = en;
+    s_br_slot_init[slot] = 1U;
 
     printf("[SNF-S5] Classic BR/EDR Slot %u %s: LAP=0x%06lX -> SW=0x%08lX%08lX\r\n",
            (unsigned)slot, enable ? "ENABLED" : "DISABLED",
@@ -169,6 +181,8 @@ int32_t sniffer_s5_init(uint16_t lo_mhz, uint32_t env_thresh,
     snf5_wr(SNF5_REG_AA_ENABLE,  ble_en ? 0x01U : 0x00U);
 
     /* Load default GIAC (Slot 0) & LIAC (Slot 1), clear Slots 2..3 */
+    s_br_slot_init[0] = 0U; s_br_slot_init[1] = 0U;
+    s_br_slot_init[2] = 0U; s_br_slot_init[3] = 0U;
     sniffer_s5_set_br_lap(0, SNF5_BT_GIAC_LAP, br_en ? 1U : 0U);
     sniffer_s5_set_br_lap(1, SNF5_BT_LIAC_LAP, br_en ? 1U : 0U);
     snf5_wr(SNF5_REG_BR_SW_LO(2), 0U);

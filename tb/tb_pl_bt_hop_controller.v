@@ -435,16 +435,29 @@ module tb_pl_bt_hop_controller;
         cfg_page_hold_ms      <= 8'd1; // 1 ms = 125,000 clks hold
         cfg_page_watch_en     <= 1'b1;
         cfg_page_clk_valid    <= 2'b11;
+        cfg_page_clk_a        <= 5'd1;
+        cfg_page_clk_b        <= 5'd8;
+        cfg_page_clk_wr       <= 1'b1;
+        @(posedge clk);
+        cfg_page_clk_wr       <= 1'b0;
+        repeat (8) @(posedge clk);
+        // xA=1/xB=8 golden: psA=13, psB=39; fhsA=(45,61) P1, fhsB=(68,76) P1 -> Unambiguous same-band Prof 1 park!
+        if (stat_page_ch_a !== 7'd13 || stat_page_ch_b !== 7'd39 || stat_cur_prof !== 3'd1) begin
+            $display("[TB-Stage9][FAIL] Case 6a PageScan xA=1/xB=8 mismatch: chA=%0d(exp 13) chB=%0d(exp 39) prof=%0d(exp 1)",
+                     stat_page_ch_a, stat_page_ch_b, stat_cur_prof);
+            errs = errs + 1;
+        end
+        // Verify Interlaced anti-trap: x=3 has primary fhs=(47,43) P1 but interlaced fhs=(31,35) P0 -> must NOT lock!
+        @(posedge clk);
         cfg_page_clk_a        <= 5'd3;
         cfg_page_clk_b        <= 5'd3;
         cfg_page_clk_wr       <= 1'b1;
         @(posedge clk);
         cfg_page_clk_wr       <= 1'b0;
         repeat (8) @(posedge clk);
-        // x=3 golden: psA=15, psB=45; fhsA(4)=47(P1), fhsB(4)=43(P1) -> Same-band Prof 1 park!
-        if (stat_page_ch_a !== 7'd15 || stat_page_ch_b !== 7'd45 || stat_cur_prof !== 3'd1) begin
-            $display("[TB-Stage9][FAIL] Case 6a PageScan x=3 mismatch: chA=%0d(exp 15) chB=%0d(exp 45) prof=%0d(exp 1)",
-                     stat_page_ch_a, stat_page_ch_b, stat_cur_prof);
+        if (stat_page_ch_a !== 7'd15 || stat_page_ch_b !== 7'd45) begin
+            $display("[TB-Stage9][FAIL] Case 6a-il PageScan x=3 mismatch: chA=%0d(exp 15) chB=%0d(exp 45)",
+                     stat_page_ch_a, stat_page_ch_b);
             errs = errs + 1;
         end
         // Verify x=4 same-band fhs_prof=0 park (psA=47, psB=43; fhsA(5)=17(P0), fhsB(5)=9(P0))
@@ -655,6 +668,92 @@ module tb_pl_bt_hop_controller;
             end else begin
                 $display("[TB-Stage10] Case 7 (2nd-Order PPM Lock + 100-Slot Silent Hold: ppm_q12=%0d exp_clks=%0d res=%0d clks) PASS",
                          stat_ppm_q12, exp_ppm_clks, sub_diff);
+            end
+        end
+
+        // Case 8: Early-Arriving Slave 1-Slot Packet in AFH MUST NOT Misfire afh_reply_hold_rem
+        //         AND Early-Arriving Master 3-Slot Packet MUST Still Protect Slave ACK
+        // ---------------------------------------------------------------------
+        begin : blk_case8_early_burst
+            reg [78:0] afh47_map;
+            integer wait_i;
+            // Exact real-world AFH(47ch) map from 20261225_171241: FFFF7FFCFFFF03000000
+            afh47_map = 79'h00000003FFFFFC7FFFFF;
+            @(posedge clk);
+            cfg_page_watch_en     <= 1'b0;
+            cfg_hop_sweep_en      <= 1'b0;
+            cfg_hop_en            <= 1'b1;
+            cfg_hop_drift_lock_en <= 1'b0;
+            cfg_hop_ppm_en        <= 1'b0;
+            // Reconn #3 s=1190 (clk = 0x245B350 + 1190 = 0x245B7F6 -> Ch2 LOW),
+            // s=1192 (0x245B7F8 -> Ch45 HIGH)!
+            arm_anchor(28'h0C375FCA, 27'h245B7F6, stat_timestamp_ns, 1'b1, afh47_map, 7'd47);
+            repeat (200) @(posedge clk);
+            if (stat_cur_prof !== 3'd0 || stat_cur_pred_ch !== 7'd2) begin
+                $display("[TB-Stage10][FAIL] Case 8a init mismatch: prof=%0d ch=%0d (exp prof=0 ch=2)",
+                         stat_cur_prof, stat_cur_pred_ch);
+                errs = errs + 1;
+            end
+            // Wait until -0.5 us (62 clks) BEFORE s=1190 -> s=1191 boundary
+            while (dut.slot_sub_cnt < 17'd78063) @(posedge clk);
+            // Assert br_target_capturing for 126 us (15750 clks) Slave NULL/POLL arriving 0.5 us early!
+            br_target_capturing <= 1'b1;
+            repeat (15750) @(posedge clk);
+            br_target_capturing <= 1'b0;
+            repeat (10) @(posedge clk);
+            if (dut.afh_reply_hold_rem !== 2'd0) begin
+                $display("[TB-Stage10][FAIL] Case 8a early 1-slot Slave misfired afh_reply_hold_rem=%0d (exp 0)!",
+                         dut.afh_reply_hold_rem);
+                errs = errs + 1;
+            end
+            // Advance to s=1192 (Ch45 HIGH) and verify PL switched to Profile 1 (2462 MHz) BEFORE slot start!
+            while (stat_cur_clk27 < 27'h245B7F8) @(posedge clk);
+            repeat (50) @(posedge clk);
+            if (stat_cur_prof !== 3'd1 || stat_cur_pred_ch !== 7'd45) begin
+                $display("[TB-Stage10][FAIL] Case 8a failed L->H switch to Ch45: prof=%0d ch=%0d (exp prof=1 ch=45)!",
+                         stat_cur_prof, stat_cur_pred_ch);
+                errs = errs + 1;
+            end else begin
+                $display("[TB-Stage10] Case 8a (Early -0.5us Slave s-1 in AFH -> clean L->H switch to Ch45) PASS");
+            end
+
+            // Case 8b: Early -0.5 us 3-slot Master burst starting before even slot 0x245B7FA MUST protect Slave ACK!
+            while (!(stat_cur_clk27 == 27'h245B7F9 && dut.slot_sub_cnt >= 17'd78063)) @(posedge clk);
+            br_target_capturing <= 1'b1;
+            // Hold across 2.5 slots (3-slot Master burst: 0x245B7FA, 7FB, ends inside 7FC)
+            repeat (2 * 78125 + 20000) @(posedge clk);
+            br_target_capturing <= 1'b0;
+            repeat (10) @(posedge clk);
+            if (dut.afh_reply_hold_rem !== 2'd1) begin
+                $display("[TB-Stage10][FAIL] Case 8b early 3-slot Master failed to arm afh_reply_hold_rem=%0d (exp 1)!",
+                         dut.afh_reply_hold_rem);
+                errs = errs + 1;
+            end else begin
+                $display("[TB-Stage10] Case 8b (Early -0.5us 3-slot Master -> afh_reply_hold_rem=1 protects Slave ACK) PASS");
+            end
+
+            // Case 8c: Fast phone crystal exceeding old -64 ppm (-20480) cap, within new -100 ppm (-32000) cap
+            cfg_hop_drift_lock_en <= 1'b1;
+            cfg_hop_ppm_en        <= 1'b1;
+            arm_anchor(28'h0C375FCA, 27'h0060000, stat_timestamp_ns, 1'b0, {79{1'b1}}, 7'd79);
+            repeat (100) @(posedge clk);
+            // 50 training hits with -70 clks/slot -> saturates -512 LSB/hit to exact -25600 (-80.0 ppm)
+            for (wait_i = 0; wait_i < 50; wait_i = wait_i + 1) begin
+                repeat (78125 - 70 - 2) @(posedge clk);
+                @(posedge clk);
+                br_target_rf_ch    <= (dut.slot_sub_cnt > 17'd39062) ? dut.next_pred_ch : stat_cur_pred_ch;
+                br_target_ac_pulse <= 1'b1;
+                @(posedge clk);
+                br_target_ac_pulse <= 1'b0;
+            end
+            repeat (1200) @(posedge clk);
+            if (stat_ppm_q12 > -16'sd22000 || stat_ppm_q12 < -16'sd32000) begin
+                $display("[TB-Stage10][FAIL] Case 8c >64ppm PPM lock out of range: ppm_q12=%0d (exp -32000..-22000)",
+                         stat_ppm_q12);
+                errs = errs + 1;
+            end else begin
+                $display("[TB-Stage10] Case 8c (>64 ppm crystal lock beyond old -20480 cap: ppm_q12=%0d) PASS",
+                         stat_ppm_q12);
             end
         end
 

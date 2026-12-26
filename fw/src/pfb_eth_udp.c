@@ -669,10 +669,20 @@ static void eth_handle_udp_cmd(pfb_eth_ctx_t *ctx,
     } else if (strncmp(cmd, "PAIR ", 5) == 0) {
         unsigned pair_only = 0U;
         unsigned long lap_a = 0UL, lap_b = 0UL;
-        if (sscanf(cmd + 5, "%u %lx %lx", &pair_only, &lap_a, &lap_b) >= 1) {
+        unsigned long uap_a = 0UL, uap_b = 0UL;
+        int np = sscanf(cmd + 5, "%u %lx %lx %lx %lx", &pair_only, &lap_a, &lap_b, &uap_a, &uap_b);
+        if (np >= 1) {
             pfb_hop_set_pair_scope((uint8_t)(pair_only ? 1U : 0U), (uint32_t)lap_a, (uint32_t)lap_b);
-            snprintf(ack, sizeof(ack), "ACK PAIR %u %06lX %06lX",
-                     pair_only ? 1U : 0U, lap_a & 0xFFFFFFUL, lap_b & 0xFFFFFFUL);
+            if (np >= 5) {
+                pfb_hop_set_pair_uaps((uint8_t)(uap_a & 0xFFUL), (uint8_t)(uap_b & 0xFFUL), 1U, 1U);
+                snprintf(ack, sizeof(ack), "ACK PAIR %u %06lX %06lX %02lX %02lX",
+                         pair_only ? 1U : 0U, lap_a & 0xFFFFFFUL, lap_b & 0xFFFFFFUL,
+                         uap_a & 0xFFUL, uap_b & 0xFFUL);
+            } else {
+                pfb_hop_set_pair_uaps(0U, 0U, 0U, 0U);
+                snprintf(ack, sizeof(ack), "ACK PAIR %u %06lX %06lX",
+                         pair_only ? 1U : 0U, lap_a & 0xFFFFFFUL, lap_b & 0xFFFFFFUL);
+            }
             eth_send_udp_to(ctx, src_mac, src_ip, src_port, (const uint8_t *)ack, (uint16_t)strlen(ack));
         }
     } else if (strncmp(cmd, "MODE ", 5) == 0) {
@@ -866,6 +876,15 @@ static void eth_handle_udp_cmd(pfb_eth_ctx_t *ctx,
                          afh_en ? 1U : 0U, (n_parsed >= 3) ? "PEND" : "NOW");
             } else {
                 snprintf(ack, sizeof(ack), "ERR HOP AFH");
+            }
+            eth_send_udp_to(ctx, src_mac, src_ip, src_port, (const uint8_t *)ack, (uint16_t)strlen(ack));
+        } else if (strncmp(sub, "AUTO ", 5) == 0) {
+            unsigned en = 0U;
+            if (sscanf(sub + 5, "%u", &en) == 1) {
+                pfb_hop_set_auto_hop(en ? 1U : 0U);
+                snprintf(ack, sizeof(ack), "ACK HOP AUTO %u", en ? 1U : 0U);
+            } else {
+                snprintf(ack, sizeof(ack), "ERR HOP AUTO");
             }
             eth_send_udp_to(ctx, src_mac, src_ip, src_port, (const uint8_t *)ack, (uint16_t)strlen(ack));
         } else if (strncmp(sub, "STOP", 4) == 0) {
@@ -1182,7 +1201,7 @@ static void stream_ddr_range(pfb_eth_ctx_t *ctx,
     inv_end   = (seg_base + end_off + 31U) & ~31U;
     Xil_DCacheInvalidateRange((uintptr_t)inv_start, inv_end - inv_start);
 
-    if (pfb_hop_is_tracking()) {
+    if (pfb_hop_needs_dma_bytes()) {
         pfb_hop_on_dma_bytes((const uint8_t *)(uintptr_t)(seg_base + start_off),
                              end_off - start_off);
     }
@@ -1201,6 +1220,15 @@ static void stream_ddr_range(pfb_eth_ctx_t *ctx,
         pfb_eth_send_stream_chunk(ctx, (const uint8_t *)(uintptr_t)(seg_base + pos),
                                   chunk, stream_flags);
         pos += chunk;
+    }
+}
+
+static void eth_hop_evt_cb(const char *evt_line, void *user)
+{
+    pfb_eth_ctx_t *ctx = (pfb_eth_ctx_t *)user;
+    if (ctx && ctx->host_mac_valid && evt_line && evt_line[0] != '\0') {
+        eth_send_udp_to(ctx, ctx->host_mac, ctx->host_ip, ctx->host_port,
+                        (const uint8_t *)evt_line, (uint16_t)strlen(evt_line));
     }
 }
 
@@ -1261,6 +1289,7 @@ int32_t sniffer_s5_eth_stream_run(struct axi_dmac *rx_dmac,
 
     sniffer_s3_eth_init(2422U);
     sniffer_s3_set_eth_track_enable(1U);
+    pfb_hop_set_evt_cb(eth_hop_evt_cb, &eth);
     if (sniffer_s5_has_ble_2m_hop()) {
         sniffer_s3_set_pl_ble_hop_enable(0U);
     }
@@ -1314,7 +1343,9 @@ int32_t sniffer_s5_eth_stream_run(struct axi_dmac *rx_dmac,
             }
             if (hw_off > seg_rd_off) {
                 uint32_t avail = hw_off - seg_rd_off;
-                uint32_t idle_flush = (sniffer_s3_is_eth_track_enabled() && !pfb_hop_is_tracking()) ? 4U : 16U;
+                uint32_t idle_flush = (pfb_hop_is_auto_enabled() ||
+                                       (sniffer_s3_is_eth_track_enabled() && !pfb_hop_is_tracking()))
+                                    ? 4U : 16U;
                 if (avail >= PFB_UDP_MAX_CHUNK_BYTES || (idle_loops >= idle_flush && avail >= 32U)) {
                     if (eth.host_mac_valid) {
                         stream_ddr_range(&eth, seg_base, seg_rd_off, hw_off, stream_flags);

@@ -522,6 +522,7 @@ module pl_bt_hop_controller #(
     reg        hold_counted_this_slot;
     reg        prev_target_cap;
     reg        burst_start_clk0;
+    reg        burst_early_wrap;    // 1 = packet started early (slot_sub_cnt > 39062); ignore 1st slot wrap
     reg [3:0]  burst_slots_held;
     reg [1:0]  afh_reply_hold_rem;  // prevents switching out of Master's channel until Slave ACK slot finishes
     reg        afh_reply_hold_slot; // suppresses miss_cnt during Slave's same-channel reply slot
@@ -542,7 +543,7 @@ module pl_bt_hop_controller #(
     reg        in_switch_win;
 
     // Stage 10 2nd-order crystal frequency (ppm) integrator
-    // Q4.12 clks/slot (1 ppm = 0.078125 clks/slot = 320 LSB, max +/-64 ppm = +/-20480)
+    // Q4.12 clks/slot (1 ppm = 0.078125 clks/slot = 320 LSB, max +/-100 ppm = +/-32000)
     reg  signed [15:0] ppm_rate_q12;
     reg         [11:0] ppm_frac_acc;
     reg         [16:0] slot_clks_eff;
@@ -570,6 +571,8 @@ module pl_bt_hop_controller #(
     reg [6:0]  ps_e_a, ps_e_b;
     reg [4:0]  fhs_z_a, fhs_z_b;
     reg [6:0]  fhs_ch_a, fhs_ch_b;
+    reg [4:0]  fhs_il_z_a, fhs_il_z_b;
+    reg [6:0]  fhs_il_ch_a, fhs_il_ch_b;
     reg [14:0] hold_x125_r;
     reg [24:0] hold_limit_clks_r;
     reg [24:0] page_hold_cnt;
@@ -617,6 +620,10 @@ module pl_bt_hop_controller #(
             fhs_z_b             <= 5'd0;
             fhs_ch_a            <= 7'd0;
             fhs_ch_b            <= 7'd0;
+            fhs_il_z_a          <= 5'd0;
+            fhs_il_z_b          <= 5'd0;
+            fhs_il_ch_a         <= 7'd0;
+            fhs_il_ch_b         <= 7'd0;
             stat_page_ch_a      <= 7'd0;
             stat_page_ch_b      <= 7'd0;
         end else begin
@@ -666,18 +673,28 @@ module pl_bt_hop_controller #(
             ps_e_b         <= page_scan_e(cfg_page_peer_uap_lap);
             fhs_z_a        <= page_scan_z(cfg_hop_uap_lap, page_clk_a_r + 5'd1);
             fhs_z_b        <= page_scan_z(cfg_page_peer_uap_lap, page_clk_b_r + 5'd1);
+            fhs_il_z_a     <= page_scan_z(cfg_hop_uap_lap, page_clk_a_r + 5'd17);
+            fhs_il_z_b     <= page_scan_z(cfg_page_peer_uap_lap, page_clk_b_r + 5'd17);
             stat_page_ch_a <= bank79_ch(mod79_9bit({4'd0, ps_z_a} + {2'd0, ps_e_a}));
             stat_page_ch_b <= bank79_ch(mod79_9bit({4'd0, ps_z_b} + {2'd0, ps_e_b}));
             fhs_ch_a       <= bank79_ch(mod79_9bit({4'd0, fhs_z_a} + {2'd0, ps_e_a}));
             fhs_ch_b       <= bank79_ch(mod79_9bit({4'd0, fhs_z_b} + {2'd0, ps_e_b}));
+            fhs_il_ch_a    <= bank79_ch(mod79_9bit({4'd0, fhs_il_z_a} + {2'd0, ps_e_a}));
+            fhs_il_ch_b    <= bank79_ch(mod79_9bit({4'd0, fhs_il_z_b} + {2'd0, ps_e_b}));
         end
     end
 
-    // Target the Master Page Response FHS channel (x+1) in Stage 9 PageScan Exact Band-Lock
-    wire [2:0] fhs_prof_a      = (fhs_ch_a <= cfg_hop_p0_hyst_max) ? 3'd0 : 3'd1;
-    wire [2:0] fhs_prof_b      = (fhs_ch_b <= cfg_hop_p0_hyst_max) ? 3'd0 : 3'd1;
-    wire       both_same_band  = (cfg_page_clk_valid == 2'b11) && (fhs_prof_a == fhs_prof_b);
-    wire       hit_clk_valid   = br_pair_hit_is_b ? cfg_page_clk_valid[1] : cfg_page_clk_valid[0];
+    // Target the Master Page Response FHS channel (x+1), guarded against Interlaced Page Scan (x+17):
+    // Only hard-lock to a single band when primary (x+1) and interlaced (x+17) FHS channels fall in
+    // the SAME band; when they straddle LO/HI, fall back to alternating hold/flip so FHS is never trapped!
+    wire [2:0] fhs_prof_a      = (fhs_ch_a    <= cfg_hop_p0_hyst_max) ? 3'd0 : 3'd1;
+    wire [2:0] fhs_prof_b      = (fhs_ch_b    <= cfg_hop_p0_hyst_max) ? 3'd0 : 3'd1;
+    wire [2:0] fhs_il_prof_a   = (fhs_il_ch_a <= cfg_hop_p0_hyst_max) ? 3'd0 : 3'd1;
+    wire [2:0] fhs_il_prof_b   = (fhs_il_ch_b <= cfg_hop_p0_hyst_max) ? 3'd0 : 3'd1;
+    wire       clk_unambig_a   = cfg_page_clk_valid[0] && (fhs_prof_a == fhs_il_prof_a);
+    wire       clk_unambig_b   = cfg_page_clk_valid[1] && (fhs_prof_b == fhs_il_prof_b);
+    wire       both_same_band  = clk_unambig_a && clk_unambig_b && (fhs_prof_a == fhs_prof_b);
+    wire       hit_clk_valid   = br_pair_hit_is_b ? clk_unambig_b : clk_unambig_a;
     wire [2:0] hit_target_prof = br_pair_hit_is_b ? fhs_prof_b : fhs_prof_a;
     wire [2:0] locked_prof     = page_locked_is_b ? fhs_prof_b : fhs_prof_a;
 
@@ -711,8 +728,8 @@ module pl_bt_hop_controller #(
     wire signed [15:0] ppm_step_clmp  = (ppm_step_raw > 18'sd512)  ?  16'sd512 :
                                         (ppm_step_raw < -18'sd512) ? -16'sd512 : ppm_step_raw[15:0];
     wire signed [16:0] ppm_next_sum   = $signed({ppm_rate_q12[15], ppm_rate_q12}) + $signed({ppm_step_clmp[15], ppm_step_clmp});
-    wire signed [15:0] ppm_next_clmp  = (ppm_next_sum > 17'sd20480)  ?  16'sd20480 :
-                                        (ppm_next_sum < -17'sd20480) ? -16'sd20480 : ppm_next_sum[15:0];
+    wire signed [15:0] ppm_next_clmp  = (ppm_next_sum > 17'sd32000)  ?  16'sd32000 :
+                                        (ppm_next_sum < -17'sd32000) ? -16'sd32000 : ppm_next_sum[15:0];
     wire               afh_reply_hold_fire = prev_target_cap && !br_target_capturing &&
                                              act_afh_en && !burst_start_clk0 &&
                                              (burst_slots_held != 4'd0);
@@ -750,6 +767,7 @@ module pl_bt_hop_controller #(
             stat_holdoff_active   <= 1'b0;
             prev_target_cap       <= 1'b0;
             burst_start_clk0      <= 1'b0;
+            burst_early_wrap      <= 1'b0;
             burst_slots_held      <= 4'd0;
             afh_reply_hold_rem    <= 2'd0;
             afh_reply_hold_slot   <= 1'b0;
@@ -800,15 +818,25 @@ module pl_bt_hop_controller #(
 
             // Burst tracking across slot boundaries for Multi-Slot Holdoff + AFH reply hold
             if (!prev_target_cap && br_target_capturing) begin
-                burst_start_clk0 <= stat_cur_clk27[0];
+                if (slot_sub_cnt > 17'd39062) begin
+                    // Packet arrived early (up to -312.5 us before its true slot boundary):
+                    // its true slot parity is (stat_cur_clk27 + 1), and the imminent wrap
+                    // does NOT turn a 1-slot packet into a multi-slot burst.
+                    burst_start_clk0 <= ~stat_cur_clk27[0];
+                    burst_early_wrap <= !(stat_locked && (slot_sub_cnt + 17'd1 >= slot_clks_eff));
+                end else begin
+                    burst_start_clk0 <= stat_cur_clk27[0];
+                    burst_early_wrap <= 1'b0;
+                end
                 burst_slots_held <= 4'd0;
             end
             if (prev_target_cap && !br_target_capturing) begin
-                // Multi-slot packet (crossed >=1 slot boundary) ending on odd slot (k+1/k+3)
+                // Multi-slot packet (crossed >=1 real slot boundary) ending on odd slot (k+1/k+3)
                 // needs 2 slots (trailing even + Slave odd reply); ending on even needs 1 slot.
                 if (afh_reply_hold_fire) begin
                     afh_reply_hold_rem <= stat_cur_clk27[0] ? 2'd2 : 2'd1;
                 end
+                burst_early_wrap <= 1'b0;
                 burst_slots_held <= 4'd0;
             end
 
@@ -842,6 +870,8 @@ module pl_bt_hop_controller #(
                 stat_holdoff_active   <= 1'b0;
                 afh_reply_hold_rem    <= 2'd0;
                 afh_reply_hold_slot   <= 1'b0;
+                burst_early_wrap      <= 1'b0;
+                burst_slots_held      <= 4'd0;
                 pend_valid            <= 1'b0;
                 need_next_kern        <= 1'b0;
                 need_cur_align_switch <= 1'b0;
@@ -867,6 +897,7 @@ module pl_bt_hop_controller #(
                 stat_holdoff_active   <= 1'b0;
                 afh_reply_hold_rem    <= 2'd0;
                 afh_reply_hold_slot   <= 1'b0;
+                burst_early_wrap      <= 1'b0;
                 burst_slots_held      <= 4'd0;
                 drift_stage           <= 2'd0;
 
@@ -1060,7 +1091,7 @@ module pl_bt_hop_controller #(
                             drift_stage <= 2'd2;
                         end
                         2'd2: begin
-                            if (d_in_range && cfg_hop_ppm_en && (drift_err_r >= -18'sd1024) && (drift_err_r <= 18'sd1024)) begin
+                            if (d_in_range && cfg_hop_ppm_en && (drift_err_r >= -18'sd2500) && (drift_err_r <= 18'sd2500)) begin
                                 ppm_rate_q12 <= ppm_next_clmp;
                                 stat_ppm_q12 <= ppm_next_clmp;
                             end
@@ -1093,8 +1124,12 @@ module pl_bt_hop_controller #(
                     if (afh_reply_hold_rem != 2'd0)
                         afh_reply_hold_rem <= afh_reply_hold_rem - 2'd1;
 
-                    if (br_target_capturing && (burst_slots_held < 4'd15))
-                        burst_slots_held <= burst_slots_held + 4'd1;
+                    if (prev_target_cap && br_target_capturing) begin
+                        if (burst_early_wrap)
+                            burst_early_wrap <= 1'b0;
+                        else if (burst_slots_held < 4'd15)
+                            burst_slots_held <= burst_slots_held + 4'd1;
+                    end
 
                     // Check instant-scheduled LMP_set_AFH transition on upcoming slot
                     if (pend_valid && !pend_next_diff[26]) begin

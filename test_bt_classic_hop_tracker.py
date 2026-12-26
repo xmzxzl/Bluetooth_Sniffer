@@ -277,6 +277,99 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(len(cmds2), 1)
         self.assertTrue(cmds2[0].startswith(f"HOP TRACK {A:06X} "))
 
+    def test_instant_cached_afh_lock_and_bogus_lmp_set_afh_guard(self):
+        # 1) Teach tracker A's 47-ch AFH map (Ch0..22, Ch26..49), then reset to Basic-79 (simulating reconnect)
+        map47 = 0x00000003FFFFFC7FFFFF
+        map20 = 0x000000000000000FFFFF
+        self.s._remember_afh_map(A, map47)
+        self.assertFalse(self.s.lock["afh_en"])
+        # 2) Queue a future 20-ch LMP_set_AFH (+100 slots), AND feed encrypted-garbage LMP_set_AFH (+20,000,000 slots)
+        bogus_lmp = bytes([(60 << 1)]) + struct.pack("<I", (OLD + 20_000_000) & CLK27_MASK) + bytes([1]) + (map20).to_bytes(10, "little")
+        self.assertEqual(self.feed(frame(A, 4, lmp=bogus_lmp)), [])
+        self.assertIsNone(self.s._pending_afh)  # bogus +3.5hr instant MUST be rejected!
+
+        # 3) Real future 20-ch LMP_set_AFH (+100 slots) while link is ALREADY hopping on cached 47-ch AFH
+        #    and Slave replies on the exact same RF channel as Master.
+        uap_lap_a = ((UA & 0xF) << 24) | A
+        def afh_frame(slot_off, lmp=None):
+            clk_s = (OLD + slot_off) & CLK27_MASK
+            ch = bt_hop_connection(uap_lap_a, clk_s & ~1, afh_en=True, afh_map=map47)
+            fr = frame(A, slot_off, lmp=lmp)
+            fr["rf_ch"] = ch
+            return fr
+
+        pend_inst = (OLD + 106) & CLK27_MASK
+        real_lmp20 = bytes([(60 << 1)]) + struct.pack("<I", pend_inst) + bytes([1]) + map20.to_bytes(10, "little")
+        c_pend = self.feed(afh_frame(6, lmp=real_lmp20))
+        self.assertEqual(len(c_pend), 1)
+        self.assertIn(f"{pend_inst:07X}", c_pend[0])
+        self.assertIsNotNone(self.s._pending_afh)
+
+        # Feed just a few Master/Slave pairs on cached 47-ch AFH -> must INSTANTLY lock map47 AND re-arm pending map20!
+        got = []
+        for s_off in range(8, 32, 2):
+            got.extend(self.feed(afh_frame(s_off)))
+            got.extend(self.feed(afh_frame(s_off + 1)))  # same-channel Slave reply
+            if self.s.lock["afh_en"]:
+                break
+        self.assertTrue(self.s.lock["afh_en"])
+        self.assertEqual(self.s.lock["afh_map"], map47)
+        self.assertTrue(any(c == f"HOP AFH 1 {map47.to_bytes(10, 'little').hex().upper()}" for c in got), got)
+        self.assertTrue(any(c.endswith(f"{pend_inst:07X}") for c in got), got)
+
+    def test_fw_evt_sync_deduplicates_track_afh_and_page(self):
+        # 1) Firmware emits EVT HOP TRACK on Role-Switch FHS for B -> PC syncs state and suppresses duplicate HOP TRACK
+        ts_fhs = T0 + SW * 625_000
+        self.s.on_fw_event(f"EVT HOP TRACK {B:06X} {UB:02X} {NEW:07X} {ts_fhs} 0 FFFFFFFFFFFFFFFFFF7F RSWITCH")
+        self.assertEqual(self.s.state, "TRACKING")
+        self.assertEqual(self.s.target_lap, B)
+        self.assertEqual(self.s.lock["clk27_1"], NEW)
+        # Same FHS arriving 3 ms later over UDP must NOT emit a duplicate HOP TRACK
+        fhs_b = build_fhs_rawdata(B, UB, UA, 1, NEW >> 1, master_nap=0x3344, hdr_lt_addr=1)
+        self.assertEqual(self.feed(frame(A, SW, fhs=fhs_b)), [])
+
+        # 2) Firmware emits EVT HOP AFH <INST> -> PC remembers map & suppresses duplicate HOP AFH
+        map20 = 0x000000000000000FFFFF
+        inst = (NEW + 80) & CLK27_MASK
+        self.s.on_fw_event(f"EVT HOP AFH 1 {map20.to_bytes(10, 'little').hex().upper()} {inst:07X}")
+        self.assertEqual(self.s._pending_afh, (inst, True, map20))
+        self.assertIn(map20, self.s._known_afh_maps[B])
+
+        # 3) Firmware emits EVT HOP PAGE after 2.5s silence -> PC syncs to PAGE_WATCH
+        self.s.on_fw_event(f"EVT HOP PAGE {((UA & 0xF) << 24) | A:07X} {((UB & 0xF) << 24) | B:07X}")
+        self.assertEqual(self.s.state, "PAGE_WATCH")
+        self.assertIsNone(self.s.lock)
+
+    def test_page_watch_peer_relock_tolerates_1slot_and_100ppm_drift(self):
+        # Enter PAGE_WATCH after tracking A at T0 (simulating missed Page FHS on reconnect)
+        self.s.on_fw_event(f"EVT HOP PAGE {((UA & 0xF) << 24) | A:07X} {((UB & 0xF) << 24) | B:07X}")
+        self.assertEqual(self.s.state, "PAGE_WATCH")
+
+        # Subcase 1: 21.6 s later with +1 slot crystal drift (exact Reconnect #1 scenario) -> 1st packet instant lock!
+        nom_slots_1 = 34560
+        fr1 = frame(A, nom_slots_1 + 1)
+        fr1["ts_ns"] = T0 + nom_slots_1 * 625_000  # arrived +1 slot early relative to uncompensated clock
+        cmds1 = self.feed(fr1)
+        self.assertEqual(len(cmds1), 1)
+        self.assertTrue(cmds1[0].startswith(f"HOP TRACK {A:06X} "))
+        self.assertEqual(self.s.lock["clk27_1"], (OLD + nom_slots_1 + 1) & CLK27_MASK)
+
+        # Subcase 2: 60 s later with +100 ppm (+10 slots) uncompensated drift -> 2-packet instant lock!
+        self.s.on_fw_event(f"EVT HOP PAGE {((UA & 0xF) << 24) | A:07X} {((UB & 0xF) << 24) | B:07X}")
+        nom_slots_2 = nom_slots_1 + 96000
+        # 1st packet at +10 slots -> arms wide-drift confirmation (prevents single-pkt FP)
+        fr2a = frame(A, nom_slots_2 + 11)
+        fr2a["ts_ns"] = T0 + nom_slots_2 * 625_000
+        self.assertEqual(self.feed(fr2a), [])
+        self.assertEqual(self.s.state, "PAGE_WATCH")
+        # 2nd packet 2 slots later with the same +10 slot offset -> locks immediately!
+        fr2b = frame(A, nom_slots_2 + 13)
+        fr2b["ts_ns"] = T0 + (nom_slots_2 + 2) * 625_000
+        cmds2 = self.feed(fr2b)
+        self.assertEqual(len(cmds2), 1)
+        self.assertTrue(cmds2[0].startswith(f"HOP TRACK {A:06X} "))
+        self.assertEqual(self.s.lock["clk27_1"], (OLD + nom_slots_2 + 13) & CLK27_MASK)
+
 
 if __name__ == "__main__":
     unittest.main()

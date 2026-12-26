@@ -326,8 +326,13 @@ class LiveStreamFramer:
                         break
         if not maybe_dm1:
             return
-
-        dec = decode_pfbr_frame(fr, {lap: uap}, clk_lock_by_lap=clk_lock)
+        # DM1 LMP packets are at most 1 slot (~1050 B in phy=5, ~540 B in phy=3);
+        # avoid running NumPy IQ demod on giant 12 KB multi-slot EDR/noise bursts.
+        phy_m = (fr["ver_flags"] >> 8) & 0x0F
+        if clk_lock is None and phy_m == 5 and len(pay) > 1500:
+            return
+        fr_dm1 = {**fr, "pay_bytes": pay[:1200]} if (phy_m == 5 and len(pay) > 1200) else fr
+        dec = decode_pfbr_frame(fr_dm1, {lap: uap}, clk_lock_by_lap=clk_lock)
         if not dec.get("crc_ok"):
             return
         pb = dec.get("payload_bytes", b"")
@@ -409,7 +414,8 @@ class LiveStreamFramer:
                 st["sres_ts"] = ts_ns
                 st["sres_hex"] = hx
         elif op == 15 and len(body) >= 2:
-            st["enc_mode_req_ts"] = ts_ns
+            if st["enc_mode_req_ts"] == 0 or (ts_ns - st["enc_mode_req_ts"]) > 3_000_000_000:
+                st["enc_mode_req_ts"] = ts_ns
             if self.show_detail:
                 print(
                     f"[BR-LIVE] LAP=0x{lap:06X} Ch{fr['rf_ch']:02d} | "
@@ -1259,6 +1265,14 @@ def run_receiver(args: argparse.Namespace) -> int:
                     _render_live_scan(now)
                 continue
 
+            if pkt.startswith(b"EVT "):
+                evt_txt = pkt.decode("ascii", errors="replace").strip()
+                if hop_session is not None:
+                    hop_session.on_fw_event(evt_txt)
+                if not scan_links:
+                    print(f"[FW-AUTO] {evt_txt}", flush=True)
+                continue
+
             if pkt.startswith(b"ACK ") or pkt.startswith(b"ERR "):
                 target = addr  # Track board's active control port automatically
                 ack_txt = pkt.decode("ascii", errors="replace").strip()
@@ -1305,9 +1319,10 @@ def run_receiver(args: argparse.Namespace) -> int:
                         snf8_ble_hop_active = True
                     if pair_addrs_tuple is not None and not pair_cmds_armed and hop_session is not None:
                         pair_cmds_armed = True
-                        la = pair_bd_a[2]
-                        lb = pair_bd_b[2]
-                        pending_cmds.append(f"PAIR {1 if pair_only else 0} {la:06X} {lb:06X}")
+                        la, ua = pair_bd_a[2], pair_bd_a[1]
+                        lb, ub = pair_bd_b[2], pair_bd_b[1]
+                        pending_cmds.append(f"PAIR {1 if pair_only else 0} {la:06X} {lb:06X} {ua:02X} {ub:02X}")
+                        pending_cmds.append(f"HOP AUTO {0 if getattr(args, 'no_fw_auto', False) else 1}")
                         pcmd = hop_session.build_page_watch_cmd()
                         if pcmd:
                             pending_cmds.append(pcmd)
@@ -1319,9 +1334,10 @@ def run_receiver(args: argparse.Namespace) -> int:
                         snf8_ble_hop_active = True
                     if pair_addrs_tuple is not None and not pair_cmds_armed and hop_session is not None:
                         pair_cmds_armed = True
-                        la = pair_bd_a[2]
-                        lb = pair_bd_b[2]
-                        pending_cmds.append(f"PAIR {1 if pair_only else 0} {la:06X} {lb:06X}")
+                        la, ua = pair_bd_a[2], pair_bd_a[1]
+                        lb, ub = pair_bd_b[2], pair_bd_b[1]
+                        pending_cmds.append(f"PAIR {1 if pair_only else 0} {la:06X} {lb:06X} {ua:02X} {ub:02X}")
+                        pending_cmds.append(f"HOP AUTO {0 if getattr(args, 'no_fw_auto', False) else 1}")
                         pcmd = hop_session.build_page_watch_cmd()
                         if pcmd:
                             pending_cmds.append(pcmd)
@@ -2107,7 +2123,7 @@ def _run_stage9_pair_selftest() -> int:
     rc = run_receiver(ns)
     stop_ev.set()
     th.join(timeout=1.0)
-    assert any(c == "PAIR 1 848C7E ADE9FC" for c in rx_cmds), f"Missing PAIR command: {rx_cmds}"
+    assert any(c.startswith("PAIR 1 848C7E ADE9FC") for c in rx_cmds), f"Missing PAIR command: {rx_cmds}"
     assert any(c.startswith("HOP PAGE 6848C7E BADE9FC ") for c in rx_cmds), f"Missing HOP PAGE command: {rx_cmds}"
     assert any(c == "MODE 0 1 1 4 0" for c in rx_cmds), f"Missing pair-only MODE 0 1 1 4 0: {rx_cmds}"
     bt_hyb = SCRIPT_DIR / f"{out_pref}_bredr.bttrp"
@@ -2278,6 +2294,7 @@ def main():
     parser.add_argument("--thresh", type=int, default=None, help="Live update ENV_THRESH (firmware default 200)")
     parser.add_argument("--rx-gain-mode", type=str, default=None, choices=["mgc", "fast", "slow", "0", "1", "2"], help="Live switch AD9361 RX gain mode (mgc=0 default, fast=1 Fast-Attack AGC, slow=2 Slow-Attack AGC)")
     parser.add_argument("--rx-gain-db", type=int, default=None, help="Manual AD9361 RX gain in dB (0..71, default 50; implies --rx-gain-mode mgc)")
+    parser.add_argument("--no-fw-auto", action="store_true", help="Disable Zynq PS autonomous fast-reaction hop control (fallback to PC-only HOP TRACK/AFH)")
     parser.add_argument("--wireshark-pipe", action="store_true", help="Stream decoded BR/EDR packets live to Wireshark Named Pipe")
     parser.add_argument("--pipe-name", type=str, default=r"\\.\pipe\bt_sniffer_live", help="Windows Named Pipe path")
     parser.add_argument(
